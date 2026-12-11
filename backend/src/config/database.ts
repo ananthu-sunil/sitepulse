@@ -1,11 +1,5 @@
-import { z } from "zod";
-
-const envSchema = z.object({
-  DATABASE_URL: z.url(),
-});
-
-const env = envSchema.parse(process.env);
+import { resolveDatabaseUrl } from "./database-url.js";
 
 export const databaseConfig = {
-  databaseUrl: env.DATABASE_URL,
+  databaseUrl: resolveDatabaseUrl(),
 };

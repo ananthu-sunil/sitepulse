@@ -1,11 +1,11 @@
 import { Pool } from "pg";
+import { resolveDatabaseUrl } from "@sitepulse/backend/config/database-url.js";
 import { runScanCycle } from "./scan-cycle.js";
 import { startScheduler } from "./scheduler.js";
 
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = resolveDatabaseUrl();
 const scanIntervalMs = Number(process.env.SCAN_INTERVAL_MS);
 
-if (!databaseUrl) {throw new Error("DATABASE_URL is not set");}
 if (!Number.isFinite(scanIntervalMs) || scanIntervalMs <= 0) {throw new Error("SCAN_INTERVAL_MS must be a positive number");}
 
 const pool = new Pool({connectionString: databaseUrl,});

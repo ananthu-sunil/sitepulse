@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolveDatabaseUrl } from "@sitepulse/backend/config/database-url.js";
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
@@ -6,8 +7,6 @@ const envSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
-
-  DATABASE_URL: z.string().url(),
 
   DATABASE_POOL_MAX: z.coerce.number().int().positive().default(10),
 
@@ -30,7 +29,7 @@ export const config = {
   port: env.PORT,
   nodeEnv: env.NODE_ENV,
   database: {
-    url: env.DATABASE_URL,
+    url: resolveDatabaseUrl(),
     poolMax: env.DATABASE_POOL_MAX,
     idleTimeoutMs: env.DATABASE_IDLE_TIMEOUT_MS,
     connectionTimeoutMs: env.DATABASE_CONNECTION_TIMEOUT_MS,

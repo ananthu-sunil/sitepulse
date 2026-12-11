@@ -5,7 +5,9 @@ services:
     image: "${ECR_REGISTRY:?Set ECR_REGISTRY}/sitepulse/server:${RELEASE_SHA:?Set RELEASE_SHA}"
     environment:
       NODE_ENV: production
-      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - database_url
     command: ["node", "backend/dist/db/migrate-cli.js"]
     restart: "no"
 
@@ -14,10 +16,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
-      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      DATABASE_URL_FILE: /run/secrets/database_url
       DATABASE_POOL_MAX: "${DATABASE_POOL_MAX:-10}"
       DATABASE_IDLE_TIMEOUT_MS: "${DATABASE_IDLE_TIMEOUT_MS:-10000}"
       DATABASE_CONNECTION_TIMEOUT_MS: "${DATABASE_CONNECTION_TIMEOUT_MS:-5000}"
+    secrets:
+      - database_url
     expose:
       - "3000"
     restart: unless-stopped
@@ -37,8 +41,10 @@ services:
     image: "${ECR_REGISTRY:?Set ECR_REGISTRY}/sitepulse/worker:${RELEASE_SHA:?Set RELEASE_SHA}"
     environment:
       NODE_ENV: production
-      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      DATABASE_URL_FILE: /run/secrets/database_url
       SCAN_INTERVAL_MS: "${SCAN_INTERVAL_MS:-5000}"
+    secrets:
+      - database_url
     restart: unless-stopped
     stop_grace_period: 30s
 
@@ -50,3 +56,11 @@ services:
     ports:
       - "8080:80"
     restart: unless-stopped
+
+# File-backed secret. Compose bind-mounts the file read-only at
+# /run/secrets/database_url. It is NOT encrypted; protection comes from the
+# file's ownership and mode (see README) and from living on tmpfs.
+# deploy-production.sh creates the file and exports its path.
+secrets:
+  database_url:
+    file: "${DATABASE_URL_SECRET_FILE:?Set DATABASE_URL_SECRET_FILE}"
