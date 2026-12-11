@@ -1,16 +1,28 @@
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 # SitePulse production deployment executor.
 # Usage: deploy-production.sh <release-sha> <aws-region> <ecr-registry>
+#
+# The production database URL is read from AWS Systems Manager Parameter Store
+# (SecureString) using the EC2 instance role. It is held in memory only: it is
+# never written to disk, never printed, and is passed only to `docker compose`.
 
 readonly APP_DIR="/opt/sitepulse"
 readonly COMPOSE_FILE="${APP_DIR}/compose.prod.yml"
+# Optional file for NON-secret configuration (for example SCAN_INTERVAL_MS).
 readonly ENV_FILE="/etc/sitepulse/production.env"
+readonly LOCK_FILE="/var/lock/sitepulse-deploy.lock"
+readonly DATABASE_URL_PARAMETER="/sitepulse/production/database-url"
 readonly HEALTH_URL="http://127.0.0.1:8080/api/ready"
 readonly HEALTH_ATTEMPTS=24
 readonly HEALTH_INTERVAL_SECONDS=5
+readonly FAILURE_LOG_LINES=50
+
+# Set to "true" once application containers may have been modified.
+rollout_started="false"
+database_url=""
 
 log() {
   printf '[deploy] %s\n' "$*"
@@ -21,6 +33,38 @@ die() {
   exit 1
 }
 
+# Replaces the database URL, and the password inside it, with a marker.
+redact() {
+  local line password=""
+
+  if [[ "$database_url" =~ ^[a-z]+://[^:/@]*:([^@]*)@ ]]; then
+    password="${BASH_REMATCH[1]}"
+  fi
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ -n "$database_url" ]]; then
+      line="${line//"$database_url"/[REDACTED]}"
+    fi
+    if [[ -n "$password" ]]; then
+      line="${line//"$password"/[REDACTED]}"
+    fi
+    printf '%s\n' "$line"
+  done
+}
+
+# shellcheck disable=SC2329  # Invoked through the EXIT trap below.
+on_exit() {
+  local status=$?
+
+  if (( status != 0 )) && [[ "$rollout_started" == "true" ]]; then
+    log "DEPLOYMENT FAILED AFTER APPLICATION ROLLOUT STARTED (exit ${status})."
+    log "Running services may be a mix of old and new releases."
+    log "No automatic rollback was performed. Database data was not touched."
+    show_failure_diagnostics
+  fi
+}
+trap on_exit EXIT
+
 if [[ $# -ne 3 ]]; then
   die "Usage: $0 <40-character-release-sha> <aws-region> <ecr-registry>"
 fi
@@ -29,41 +73,80 @@ release_sha="$1"
 aws_region="$2"
 ecr_registry="$3"
 
+# ---------------------------------------------------------------------------
+# 1. Validate configuration (no state is modified).
+# ---------------------------------------------------------------------------
+
 [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]] ||
   die "Release SHA must be a full 40-character lowercase commit SHA."
 
-[[ "$aws_region" =~ ^[a-z0-9-]+$ ]] ||
+[[ "$aws_region" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] ||
   die "Invalid AWS region format."
 
 [[ "$ecr_registry" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$ ]] ||
   die "ECR registry must be an AWS commercial-region registry hostname."
 
-[[ -f "$COMPOSE_FILE" ]] ||
-  die "Production Compose file not found: $COMPOSE_FILE"
-
-[[ -f "$ENV_FILE" && -r "$ENV_FILE" ]] ||
-  die "Production environment file is missing or unreadable."
-
-env_mode="$(stat -c '%a' "$ENV_FILE")"
-
-[[ "$env_mode" == "600" ]] ||
-  die "Production environment file must have permissions 600."
-
 [[ "$(id -u)" -eq 0 ]] ||
   die "Run this deployment executor as root through the approved deployment mechanism."
 
-for command in docker aws curl; do
+for command in docker aws curl flock; do
   command -v "$command" >/dev/null 2>&1 ||
     die "Required command not found: $command"
 done
 
+docker compose version >/dev/null 2>&1 ||
+  die "The Docker Compose plugin is not available."
+
+[[ -f "$COMPOSE_FILE" ]] ||
+  die "Production Compose file not found: $COMPOSE_FILE"
+
+compose_env_args=()
+
+if [[ -e "$ENV_FILE" ]]; then
+  [[ -f "$ENV_FILE" && -r "$ENV_FILE" ]] ||
+    die "Environment file exists but is not a readable regular file: $ENV_FILE"
+
+  env_mode="$(stat -c '%a' "$ENV_FILE")"
+
+  [[ "$env_mode" == "600" ]] ||
+    die "Environment file must have permissions 600: $ENV_FILE"
+
+  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=' "$ENV_FILE"; then
+    die "DATABASE_URL must not be defined in $ENV_FILE. Store it in Parameter Store."
+  fi
+
+  compose_env_args=(--env-file "$ENV_FILE")
+else
+  # Explicitly disable Compose's automatic ${APP_DIR}/.env lookup.
+  compose_env_args=(--env-file /dev/null)
+  log "No environment file at $ENV_FILE; using Compose defaults for non-secret settings."
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Acquire the deployment lock before any deployment mutation.
+#    The lock is tied to file descriptor 9 and is released by the kernel when
+#    this process exits, however it exits.
+# ---------------------------------------------------------------------------
+
+exec 9>"$LOCK_FILE" ||
+  die "Cannot open lock file: $LOCK_FILE"
+
+flock --nonblock 9 ||
+  die "Another deployment is already running (lock: $LOCK_FILE). Nothing was changed."
+
+log "Deployment lock acquired."
+
+export AWS_REGION="$aws_region"
+export AWS_DEFAULT_REGION="$aws_region"
 export RELEASE_SHA="$release_sha"
 export ECR_REGISTRY="$ecr_registry"
-export AWS_REGION="$aws_region"
 
+# DATABASE_URL is deliberately NOT exported to the whole script. It is set only
+# in the environment of each `docker compose` process. A value set this way
+# takes precedence over any --env-file entry.
 compose() {
-  docker compose \
-    --env-file "$ENV_FILE" \
+  DATABASE_URL="$database_url" docker compose \
+    ${compose_env_args[@]+"${compose_env_args[@]}"} \
     --file "$COMPOSE_FILE" \
     "$@"
 }
@@ -84,9 +167,55 @@ verify_service_running() {
     die "Service $service is not running; state: $state"
 }
 
+# shellcheck disable=SC2329  # Invoked from on_exit.
+show_failure_diagnostics() {
+  log "Container status:"
+  compose ps --all 2>&1 | redact || true
+
+  local service
+  for service in server worker client; do
+    log "Last ${FAILURE_LOG_LINES} log lines for ${service} (credentials redacted):"
+    compose logs --no-color --tail "$FAILURE_LOG_LINES" "$service" 2>&1 | redact || true
+  done
+}
+
+# ---------------------------------------------------------------------------
+# 3. Retrieve the database connection string from Parameter Store.
+#    Doubles as the check that the instance identity can read the parameter.
+# ---------------------------------------------------------------------------
+
+log "Retrieving database connection string from Parameter Store (${DATABASE_URL_PARAMETER})."
+
+database_url="$(
+  aws ssm get-parameter \
+    --region "$aws_region" \
+    --name "$DATABASE_URL_PARAMETER" \
+    --with-decryption \
+    --query 'Parameter.Value' \
+    --output text
+)" ||
+  die "Could not read ${DATABASE_URL_PARAMETER}. Check the instance role (ssm:GetParameter, kms:Decrypt) and the region."
+
+[[ -n "$database_url" && "$database_url" != "None" ]] ||
+  die "Parameter ${DATABASE_URL_PARAMETER} is empty."
+
+[[ "$database_url" =~ ^postgres(ql)?://[^[:space:]]+$ ]] ||
+  die "Parameter ${DATABASE_URL_PARAMETER} is not a postgres:// or postgresql:// URL."
+
+log "Database connection string retrieved."
+
+# ---------------------------------------------------------------------------
+# 4. Validate the Compose configuration with the real values. Output is
+#    discarded because rendered configuration contains the secret.
+# ---------------------------------------------------------------------------
+
 log "Validating production Compose configuration."
-compose config --quiet ||
-  die "Production Compose configuration is invalid."
+compose config --quiet >/dev/null 2>&1 ||
+  die "Production Compose configuration is invalid (run 'docker compose config' manually with the release variables set; its output contains the secret)."
+
+# ---------------------------------------------------------------------------
+# 5. Authenticate to ECR and pull every image before touching running services.
+# ---------------------------------------------------------------------------
 
 log "Authenticating to ECR using the EC2 AWS identity."
 aws ecr get-login-password --region "$aws_region" |
@@ -97,15 +226,25 @@ aws ecr get-login-password --region "$aws_region" |
 
 log "Pulling all application images for release $release_sha."
 compose pull server worker client ||
-  die "Image pull failed; migration has not been started."
+  die "Image pull failed; migration has not been started and running services are unchanged."
+
+# ---------------------------------------------------------------------------
+# 6. Migrate. A failure here aborts the deployment before any rollout.
+# ---------------------------------------------------------------------------
 
 log "Running database migrations."
-compose --profile ops run --rm --no-deps migration ||
-  die "Database migration failed; application rollout aborted."
+compose --profile ops run --rm --no-deps -T migration 2>&1 | redact ||
+  die "Database migration failed; application rollout was not started and running services are unchanged."
+
+# ---------------------------------------------------------------------------
+# 7. Roll out. From here on, failures leave services in an unknown mix.
+# ---------------------------------------------------------------------------
+
+rollout_started="true"
 
 log "Starting application services."
 compose up -d --no-build server worker client ||
-  die "Application service update failed. Inspect service state before recovery."
+  die "Application service update failed."
 
 log "Verifying application container states."
 verify_service_running server
@@ -127,5 +266,4 @@ for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt++)); do
 done
 
 log "ERROR: API readiness check failed after the allotted wait."
-compose ps --all || true
 die "Deployment did not pass readiness. No automatic rollback was performed."

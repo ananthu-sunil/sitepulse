@@ -835,6 +835,127 @@ Only the generated frontend assets are copied into the final Nginx image.
 
 ---
 
+# Production Deployment (EC2 + Docker Compose)
+
+Production runs on a single EC2 host using `compose.prod.yml`. PostgreSQL is
+an external database (Amazon RDS); there is no database container.
+Deployments are executed by `scripts/deploy-production.sh`.
+
+## Database connection string (Parameter Store)
+
+The production `DATABASE_URL` is stored in AWS Systems Manager Parameter Store:
+
+| Setting | Value |
+|---|---|
+| Parameter name | `/sitepulse/production/database-url` |
+| Type | `SecureString` |
+| Value | A full `postgresql://user:password@host:5432/dbname?sslmode=require` URL |
+
+**Why SecureString:** the value contains the database password. A SecureString
+is encrypted at rest with AWS KMS, access is controlled and audited through IAM
+and CloudTrail, and the secret never has to exist in Git, in an image, or in a
+file on the host. Do not store it in `/etc/sitepulse/production.env`; the
+deployment script refuses to run if `DATABASE_URL` is defined there.
+
+The parameter is created manually (or by infrastructure code that does not
+expose the password in state) and is never created by the deployment script.
+
+## IAM permissions required on the EC2 instance role
+
+The script uses the instance's own AWS identity. No access keys are used.
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "ssm:GetParameter",
+  "Resource": "arn:aws:ssm:<region>:<account-id>:parameter/sitepulse/production/database-url"
+}
+```
+
+- If the parameter is encrypted with a customer-managed KMS key, the role also
+  needs `kms:Decrypt` on that key. The default AWS managed key (`alias/aws/ssm`)
+  needs no extra grant.
+- ECR image pulls additionally need `ecr:GetAuthorizationToken` (on `*`) and
+  `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer` and
+  `ecr:BatchCheckLayerAvailability` on the three `sitepulse/*` repositories.
+
+## Host layout
+
+| Path | Purpose |
+|---|---|
+| `/opt/sitepulse/compose.prod.yml` | Production Compose file (required) |
+| `/etc/sitepulse/production.env` | Optional. Non-secret settings only, for example `SCAN_INTERVAL_MS`. Must be mode `600`. |
+| `/var/lock/sitepulse-deploy.lock` | Deployment lock file (created automatically) |
+
+Required host commands: `docker` (with the Compose plugin), `aws` (CLI v2),
+`curl`, `flock`.
+
+## Script usage
+
+```text
+deploy-production.sh <release-sha> <aws-region> <ecr-registry>
+```
+
+| Argument | Format |
+|---|---|
+| `release-sha` | Full 40-character lowercase commit SHA. It must already be published to ECR as the image tag for `server`, `worker` and `client`. |
+| `aws-region` | For example `ap-south-2` |
+| `ecr-registry` | `<account-id>.dkr.ecr.<region>.amazonaws.com` |
+
+The script must run as root. Run it manually on the instance (for example from
+an SSM Session Manager session):
+
+```bash
+sudo bash /opt/sitepulse/scripts/deploy-production.sh \
+  "<40-char-sha>" "<aws-region>" "<account-id>.dkr.ecr.<aws-region>.amazonaws.com"
+```
+
+## What the script does
+
+1. Validates arguments, required commands, the Compose file and the optional
+   environment file. Nothing is changed.
+2. Takes an exclusive `flock` lock. If another deployment is running, it exits
+   immediately with an error and changes nothing.
+3. Reads the database URL from Parameter Store. The value is kept in memory,
+   never written to disk or logged, and passed only to `docker compose`.
+4. Validates the Compose configuration with the real values.
+5. Logs in to ECR and pulls the `server`, `worker` and `client` images.
+6. Runs database migrations. If they fail, the application is not touched.
+7. Starts `server`, `worker` and `client`, then verifies the containers are
+   running and `GET /api/ready` succeeds through the client (nginx) on port 8080.
+
+Steps 1 to 6 do not modify running application containers. If the script fails
+at step 7 or later, it prints that the deployment failed **after rollout
+started**, together with container status and the last log lines (with the
+database URL redacted). There is no automatic rollback, and the script never
+deletes volumes or database data. To roll back, run the script again with the
+previous known-good SHA. Check that the migrations that were applied are
+compatible with the older release first.
+
+## Inspecting a failed deployment
+
+The script output (shown in your terminal, or in the SSM command output)
+states which step failed. `docker compose` commands need `DATABASE_URL` to be
+set, so use plain Docker commands to inspect:
+
+```bash
+docker ps -a --filter label=com.docker.compose.project=sitepulse
+docker logs --tail 100 <container-name>
+docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' <container-name>
+```
+
+Common causes:
+
+| Message | Likely cause |
+|---|---|
+| `Another deployment is already running` | A deployment is in progress. Wait for it, then retry. |
+| `Could not read /sitepulse/production/database-url` | Missing IAM permission, wrong region, or the parameter does not exist. |
+| `DATABASE_URL must not be defined in ...` | Remove it from `/etc/sitepulse/production.env`. |
+| `Image pull failed` | The SHA was not published to ECR, or the role lacks ECR permissions. |
+| `Database migration failed` | Check the database is reachable from the host and TLS is configured in the URL. |
+
+---
+
 # Security Considerations
 
 SitePulse intentionally keeps secrets outside the repository.
