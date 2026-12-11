@@ -106,7 +106,32 @@ okeval "no secret in output" noleak
 okeval "no secret in any command argument" noargv
 
 # ---------------------------------------------------------------------------
+echo "== 1b. regression: first deployment when no stable secret file exists"
+# Real Compose (v2.20.3 .. v5.8.1) accepts a missing secret source for `config`
+# and `pull` but the Docker daemon rejects it for `run` and `up`. The stub docker
+# enforces the same rule, so this fails if the script ever creates a container
+# before the referenced secret file exists.
+okeval "stub enforces the rule (self-test: run with a missing source fails)" \
+  '! DATABASE_URL_SECRET_FILE=/nonexistent/database-url /stubs/docker compose --profile ops run migration 2>/tmp/stub-err && grep -q "bind source path does not exist" /tmp/stub-err'
+reset_host
+okeval "precondition: no stable secret file, no secret directory" '[[ ! -e $STABLE && ! -e $ROOT ]]'
+export FAKE_DB_URL="$URL_A"
+go ok
+okeval "first deployment succeeds with no pre-existing secret file" '[[ $RC -eq 0 ]]'
+okeval "no 'bind source path does not exist' error anywhere" '! grep -q "does not exist" /tmp/out'
+okeval "config ran while the stable file did not exist (valid: Compose accepts it)" 'call_block config | grep -q "stable: missing"'
+okeval "pull ran while the stable file did not exist (valid: Compose accepts it)" 'call_block pull | grep -q "stable: missing"'
+okeval "migration ran against an EXISTING candidate with the final owner and mode" 'call_block run | grep -q "path=candidate" && call_block run | grep -q "referenced: meta=100:101:400 content=A"'
+okeval "stable file still absent while the migration ran" 'call_block run | grep -q "stable: missing"'
+okeval "rollout ran against an EXISTING promoted stable file" 'call_block up | grep -q "path=stable" && call_block up | grep -q "referenced: meta=100:101:400 content=A"'
+okeval "stable file exists afterwards with correct owner, mode and content" '[[ "$(meta $STABLE)" == "100:101:400" && "$(stable_label)" == A ]]'
+okeval "no candidate left" '[[ "$(cands)" -eq 0 ]]'
+okeval "no secret in output or arguments" 'noleak && noargv'
+okeval "fresh-host migration failure leaves nothing behind and never reaches rollout" 'reset_host; go migfail; [[ $RC -ne 0 && ! -e $STABLE && "$(cands)" -eq 0 ]] && ! grep -q "compose up" /tmp/calls.log'
+
+# ---------------------------------------------------------------------------
 echo "== 2. redeploy with an unchanged secret"
+reset_host; go ok
 go ok
 okeval "exit 0" '[[ $RC -eq 0 ]]'
 okeval "secret still present, unchanged, correct owner and mode" '[[ "$(stable_label)" == A && "$(meta $STABLE)" == "100:101:400" ]]'

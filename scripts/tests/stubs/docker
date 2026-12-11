@@ -32,6 +32,15 @@ if [[ "$sub" == "compose" ]]; then
     echo "  referenced: $(describe "${DATABASE_URL_SECRET_FILE:-/nonexistent}")"
     echo "  stable: $(describe $STABLE)"
   } >> /tmp/calls.log
+  # Mirrors the real behaviour verified with Docker Compose v2.20.3, v2.24.7,
+  # v2.29.7, v2.35.1 and v5.8.1: `config` and `pull` accept a missing file-backed
+  # secret source, but creating a container (`run`, `up`) fails because the Docker
+  # daemon cannot bind-mount a path that does not exist.
+  if [[ "$verb" == "run" || "$verb" == "up" ]] &&
+     [[ -n "${DATABASE_URL_SECRET_FILE:-}" && ! -e "${DATABASE_URL_SECRET_FILE}" ]]; then
+    echo "Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: ${DATABASE_URL_SECRET_FILE}" >&2
+    exit 1
+  fi
   case "$verb" in
     version|config) exit 0 ;;
     pull) [[ "${MODE:-}" == "pullfail" ]] && exit 1; exit 0 ;;
