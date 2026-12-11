@@ -121,8 +121,18 @@ run "database_is_private_encrypted_and_has_no_password" {
   }
 
   assert {
-    condition     = aws_db_instance.main.engine == "postgres" && aws_db_instance.main.db_name == "sitepulse" && aws_db_instance.main.backup_retention_period == 7
-    error_message = "Unexpected engine, database name or backup retention defaults."
+    condition     = aws_db_instance.main.engine == "postgres" && aws_db_instance.main.engine_version == "17"
+    error_message = "The default database must be PostgreSQL 17, the version CI tests against."
+  }
+
+  assert {
+    condition     = aws_db_instance.main.instance_class == "db.t4g.micro"
+    error_message = "The default RDS instance class must be db.t4g.micro."
+  }
+
+  assert {
+    condition     = aws_db_instance.main.db_name == "sitepulse" && aws_db_instance.main.backup_retention_period == 7
+    error_message = "Unexpected database name or backup retention defaults."
   }
 
   assert {

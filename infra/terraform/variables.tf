@@ -121,9 +121,9 @@ variable "db_instance_class" {
 }
 
 variable "db_engine_version" {
-  description = "PostgreSQL version. A major version such as 18 lets RDS pick the current minor release; minor upgrades then apply automatically."
+  description = "PostgreSQL version. A major version such as 17 lets RDS pick the current minor release; minor upgrades then apply automatically. CI tests against the same major version (see the README)."
   type        = string
-  default     = "18"
+  default     = "17"
 }
 
 variable "db_name" {

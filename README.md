@@ -634,6 +634,11 @@ service.
 
 SitePulse uses PostgreSQL for persistent storage.
 
+**PostgreSQL versions.** Production (Amazon RDS) and CI use **PostgreSQL 17**.
+The local Compose database uses `postgres:18.4` and is intentionally unchanged:
+its existing data volume was created by 18, and a 17 server cannot open it.
+See [PostgreSQL versions](infra/terraform/README.md#postgresql-versions).
+
 The Compose setup provides:
 
 - PostgreSQL container

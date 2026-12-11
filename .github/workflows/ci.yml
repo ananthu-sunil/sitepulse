@@ -11,7 +11,9 @@ jobs:
 
     services:
       postgres:
-        image: postgres:18.4
+        # PostgreSQL 17 matches production (RDS). Local development uses 18.4;
+        # see "PostgreSQL versions" in infra/terraform/README.md.
+        image: postgres:17.12
         env:
           POSTGRES_DB: sitepulse_test
           POSTGRES_USER: sitepulse
