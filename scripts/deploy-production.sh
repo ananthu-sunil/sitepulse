@@ -6,45 +6,38 @@ umask 077
 # Usage: deploy-production.sh <release-sha> <aws-region> <ecr-registry>
 #
 # The production database URL is read from AWS Systems Manager Parameter Store
-# (SecureString) using the EC2 instance role and written to a short-lived,
-# root-controlled file on tmpfs. Docker Compose mounts that file read-only into
-# the server, worker and migration containers as a secret, and the applications
-# read it through DATABASE_URL_FILE. The URL is never placed in a container
-# environment variable, so it does not appear in `docker inspect`.
+# (SecureString) using the EC2 instance role. It is written to one stable file,
+# /run/sitepulse/database-url, on tmpfs. Docker Compose mounts that file
+# read-only into the server, worker and migration containers as a secret and the
+# applications read it through DATABASE_URL_FILE. The URL is never placed in a
+# container environment variable, so it does not appear in `docker inspect`.
 #
-# The file is removed when this script exits, on success or failure.
+# Secret lifecycle:
+#   * The stable file is NOT removed when this script exits. Containers that
+#     restart (crash, docker restart, daemon restart) re-mount it by path.
+#   * A new value is staged as a candidate file, verified by running the
+#     migration against it, and only then swapped in with an atomic rename. If
+#     any earlier step fails, the existing file is untouched.
+#   * After a reboot /run is empty. sitepulse-database-secret.service runs
+#     restore-database-secret.sh before Docker starts to recreate the file.
 
 readonly APP_DIR="/opt/sitepulse"
 readonly COMPOSE_FILE="${APP_DIR}/compose.prod.yml"
 # Optional file for NON-secret configuration (for example SCAN_INTERVAL_MS).
 readonly ENV_FILE="/etc/sitepulse/production.env"
-readonly LOCK_FILE="/var/lock/sitepulse-deploy.lock"
-readonly DATABASE_URL_PARAMETER="/sitepulse/production/database-url"
-# Runtime secret storage. /run must be memory backed (tmpfs); verified below.
-readonly RUNTIME_DIR="/run"
-readonly SECRET_ROOT="${RUNTIME_DIR}/sitepulse"
-readonly SECRET_DIR_PREFIX="deploy"
-readonly SECRET_FILE_NAME="database-url"
 readonly HEALTH_URL="http://127.0.0.1:8080/api/ready"
 readonly HEALTH_ATTEMPTS=24
 readonly HEALTH_INTERVAL_SECONDS=5
 readonly FAILURE_LOG_LINES=50
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+# shellcheck source=lib/sitepulse-secret.sh
+source "${SCRIPT_DIR}/lib/sitepulse-secret.sh"
+
 # Set to "true" once application containers may have been modified.
 rollout_started="false"
 database_url=""
-# Exactly the paths this run created. Cleanup removes nothing else.
-secret_dir=""
-secret_file=""
-
-log() {
-  printf '[deploy] %s\n' "$*"
-}
-
-die() {
-  log "ERROR: $*"
-  exit 1
-}
 
 # Replaces the database URL, and the password inside it, with a marker.
 redact() {
@@ -65,31 +58,13 @@ redact() {
   done
 }
 
-# Removes only the file and directory created by this run.
-# shellcheck disable=SC2329  # Invoked from on_exit.
-remove_secret_file() {
-  if [[ -n "$secret_file" ]]; then
-    rm -f -- "$secret_file" || true
-
-    if [[ -e "$secret_file" ]]; then
-      log "WARNING: could not remove the runtime secret file: $secret_file"
-      log "Remove it manually: rm -f -- '$secret_file'"
-    else
-      log "Runtime secret file removed."
-    fi
-  fi
-
-  if [[ -n "$secret_dir" ]]; then
-    rmdir -- "$secret_dir" 2>/dev/null || true
-  fi
-}
-
 # shellcheck disable=SC2329  # Invoked through the EXIT trap below.
 on_exit() {
   local status=$?
 
-  # Never leave the credential on disk, whatever happened.
-  remove_secret_file
+  # Only an unpromoted candidate is removed. The stable secret file is kept on
+  # purpose so containers can restart.
+  secret_discard_candidate
 
   if (( status != 0 )) && [[ "$rollout_started" == "true" ]]; then
     log "DEPLOYMENT FAILED AFTER APPLICATION ROLLOUT STARTED (exit ${status})."
@@ -131,7 +106,7 @@ unset DATABASE_URL DATABASE_URL_FILE DATABASE_URL_SECRET_FILE
 [[ "$(id -u)" -eq 0 ]] ||
   die "Run this deployment executor as root through the approved deployment mechanism."
 
-for command in docker aws curl flock grep install mktemp stat chown chmod; do
+for command in docker aws curl flock grep install mktemp mv stat chown chmod; do
   command -v "$command" >/dev/null 2>&1 ||
     die "Required command not found: $command"
 done
@@ -141,13 +116,6 @@ docker compose version >/dev/null 2>&1 ||
 
 [[ -f "$COMPOSE_FILE" ]] ||
   die "Production Compose file not found: $COMPOSE_FILE"
-
-# The credential must only ever be written to memory-backed storage.
-runtime_fs_type="$(stat -f -c '%T' "$RUNTIME_DIR")" ||
-  die "Cannot determine the filesystem type of $RUNTIME_DIR."
-
-[[ "$runtime_fs_type" == "tmpfs" || "$runtime_fs_type" == "ramfs" ]] ||
-  die "$RUNTIME_DIR is not memory backed (filesystem: $runtime_fs_type). Refusing to write the database credential to disk-backed storage."
 
 compose_env_args=()
 
@@ -189,6 +157,9 @@ export AWS_REGION="$aws_region"
 export AWS_DEFAULT_REGION="$aws_region"
 export RELEASE_SHA="$release_sha"
 export ECR_REGISTRY="$ecr_registry"
+# Compose reads the secret's PATH (not its value) from this variable. It points
+# at the stable file now and is switched to the candidate for the migration.
+export DATABASE_URL_SECRET_FILE="$SECRET_FILE"
 
 compose() {
   docker compose \
@@ -251,74 +222,22 @@ image_identity() {
 }
 
 # ---------------------------------------------------------------------------
-# 3. Prepare private runtime secret storage (still no application changes).
+# 3. Prepare secret storage (verifies tmpfs) and retrieve the secret.
+#    Nothing here touches the existing secret file or running containers.
 # ---------------------------------------------------------------------------
 
-install -d -m 0700 -o root -g root "$SECRET_ROOT" ||
-  die "Cannot create $SECRET_ROOT."
-
-[[ -d "$SECRET_ROOT" && ! -L "$SECRET_ROOT" ]] ||
-  die "$SECRET_ROOT must be a real directory, not a symlink."
-
-[[ "$(stat -c '%u:%a' "$SECRET_ROOT")" == "0:700" ]] ||
-  die "$SECRET_ROOT must be owned by root with mode 700."
-
-# Remove leftovers from a run that was killed without cleanup (for example
-# SIGKILL). Only directories created by this script are touched, and only the
-# secret file inside them; rmdir refuses to remove a non-empty directory.
-shopt -s nullglob
-for stale_dir in "$SECRET_ROOT/${SECRET_DIR_PREFIX}."*; do
-  if [[ -d "$stale_dir" && ! -L "$stale_dir" ]]; then
-    rm -f -- "${stale_dir}/${SECRET_FILE_NAME}"
-    rmdir -- "$stale_dir" 2>/dev/null ||
-      log "WARNING: left unexpected contents in stale directory: $stale_dir"
-  fi
-done
-shopt -u nullglob
-
-# ---------------------------------------------------------------------------
-# 4. Retrieve the database connection string from Parameter Store.
-#    Doubles as the check that the instance identity can read the parameter.
-# ---------------------------------------------------------------------------
+secret_prepare_root
+secret_discard_stale_candidates
 
 log "Retrieving database connection string from Parameter Store (${DATABASE_URL_PARAMETER})."
 
-database_url="$(
-  aws ssm get-parameter \
-    --region "$aws_region" \
-    --name "$DATABASE_URL_PARAMETER" \
-    --with-decryption \
-    --query 'Parameter.Value' \
-    --output text
-)" ||
-  die "Could not read ${DATABASE_URL_PARAMETER}. Check the instance role (ssm:GetParameter, kms:Decrypt) and the region."
-
-[[ -n "$database_url" && "$database_url" != "None" ]] ||
-  die "Parameter ${DATABASE_URL_PARAMETER} is empty."
-
-[[ "$database_url" =~ ^postgres(ql)?://[^[:space:]]+$ ]] ||
-  die "Parameter ${DATABASE_URL_PARAMETER} is not a postgres:// or postgresql:// URL."
+database_url="$(secret_fetch "$aws_region")" ||
+  die "Could not obtain the database connection string."
 
 log "Database connection string retrieved."
 
-# Write the secret file. `printf` is a shell builtin, so the value is never
-# placed on any command line. The directory is new and unique to this run.
-secret_dir="$(mktemp -d "${SECRET_ROOT}/${SECRET_DIR_PREFIX}.XXXXXX")" ||
-  die "Cannot create a private directory under $SECRET_ROOT."
-secret_file="${secret_dir}/${SECRET_FILE_NAME}"
-
-( set -o noclobber; printf '%s' "$database_url" > "$secret_file" ) ||
-  die "Cannot write the runtime secret file."
-
-# Owned by root and unreadable by others until the container user is known.
-chmod 0400 "$secret_file" ||
-  die "Cannot restrict permissions on the runtime secret file."
-
-# Compose reads the file path (not the value) from this variable.
-export DATABASE_URL_SECRET_FILE="$secret_file"
-
 # ---------------------------------------------------------------------------
-# 5. Validate the Compose configuration. The rendered configuration contains
+# 4. Validate the Compose configuration. The rendered configuration contains
 #    only the secret file path, never its contents.
 # ---------------------------------------------------------------------------
 
@@ -327,7 +246,7 @@ compose config --quiet >/dev/null 2>&1 ||
   die "Production Compose configuration is invalid (run 'docker compose config' manually with RELEASE_SHA, ECR_REGISTRY and DATABASE_URL_SECRET_FILE set)."
 
 # ---------------------------------------------------------------------------
-# 6. Authenticate to ECR and pull every image before touching running services.
+# 5. Authenticate to ECR and pull every image before touching running services.
 # ---------------------------------------------------------------------------
 
 log "Authenticating to ECR using the EC2 AWS identity."
@@ -342,9 +261,9 @@ compose pull server worker client ||
   die "Image pull failed; migration has not been started and running services are unchanged."
 
 # ---------------------------------------------------------------------------
-# 7. Give the secret file to the non-root user the containers run as.
-#    Compose bind-mounts the file, so the container sees the host file's
-#    ownership. Mode 0400 keeps it unreadable to every other user.
+# 6. Stage the secret as a candidate owned by the non-root user the containers
+#    run as. Compose bind-mounts the file, so the container sees the host
+#    file's owner; mode 0400 keeps it unreadable to every other user.
 # ---------------------------------------------------------------------------
 
 server_image="${ecr_registry}/sitepulse/server:${release_sha}"
@@ -361,18 +280,41 @@ worker_gid="$(image_identity "$worker_image" -g)"
 (( server_uid != 0 )) ||
   die "The application images run as root. Refusing to deploy."
 
-chown "${server_uid}:${server_gid}" "$secret_file" ||
-  die "Cannot set ownership of the runtime secret file."
-chmod 0400 "$secret_file" ||
-  die "Cannot restrict permissions on the runtime secret file."
+secret_owner="${server_uid}:${server_gid}"
+
+secret_stage "$secret_owner" "$database_url"
+
+# Containers keep the old file mounted, so they only pick up a changed value or
+# owner if they are recreated. Decide that now, before the file is replaced.
+secret_changed="true"
+if [[ -f "$SECRET_FILE" &&
+      "$(stat -c '%u:%g' "$SECRET_FILE")" == "$secret_owner" &&
+      "$(<"$SECRET_FILE")" == "$database_url" ]]; then
+  secret_changed="false"
+fi
 
 # ---------------------------------------------------------------------------
-# 8. Migrate. A failure here aborts the deployment before any rollout.
+# 7. Migrate using the CANDIDATE secret. This proves the new credential works
+#    before it replaces the file that restarting containers depend on. A
+#    failure aborts the deployment and leaves the existing secret untouched.
 # ---------------------------------------------------------------------------
+
+export DATABASE_URL_SECRET_FILE="$SECRET_CANDIDATE"
 
 log "Running database migrations."
 compose --profile ops run --rm --no-deps -T migration 2>&1 | redact ||
-  die "Database migration failed; application rollout was not started and running services are unchanged."
+  die "Database migration failed; application rollout was not started, running services and the existing secret file are unchanged."
+
+# ---------------------------------------------------------------------------
+# 8. Promote the candidate with an atomic rename and record the non-secret
+#    state that boot recovery needs.
+# ---------------------------------------------------------------------------
+
+secret_record_state "$secret_owner" "$aws_region"
+secret_promote "$secret_owner"
+export DATABASE_URL_SECRET_FILE="$SECRET_FILE"
+
+log "Database secret installed at ${SECRET_FILE} (owner ${secret_owner}, mode 0400, changed: ${secret_changed})."
 
 # ---------------------------------------------------------------------------
 # 9. Roll out. From here on, failures leave services in an unknown mix.
@@ -380,8 +322,13 @@ compose --profile ops run --rm --no-deps -T migration 2>&1 | redact ||
 
 rollout_started="true"
 
+up_args=(-d --no-build)
+if [[ "$secret_changed" == "true" ]]; then
+  up_args+=(--force-recreate)
+fi
+
 log "Starting application services."
-compose up -d --no-build server worker client ||
+compose up "${up_args[@]}" server worker client ||
   die "Application service update failed."
 
 log "Verifying application container states."
@@ -395,6 +342,7 @@ for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt++)); do
       --max-time 4 \
       "$HEALTH_URL" >/dev/null; then
     log "Release $release_sha passed the readiness check."
+    log "The secret file is kept at ${SECRET_FILE} so containers can restart."
     exit 0
   fi
 

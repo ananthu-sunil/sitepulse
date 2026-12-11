@@ -60,7 +60,10 @@ services:
 # File-backed secret. Compose bind-mounts the file read-only at
 # /run/secrets/database_url. It is NOT encrypted; protection comes from the
 # file's ownership and mode (see README) and from living on tmpfs.
-# deploy-production.sh creates the file and exports its path.
+# deploy-production.sh exports the path (/run/sitepulse/database-url). That
+# file is stable across deployments and restarts so a restarting container can
+# always re-mount it; deploy-production.sh replaces it atomically and
+# restore-database-secret.sh recreates it after a reboot.
 secrets:
   database_url:
     file: "${DATABASE_URL_SECRET_FILE:?Set DATABASE_URL_SECRET_FILE}"

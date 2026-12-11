@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+echo "curl" >> /tmp/calls.log
+[[ "${MODE:-}" == "notready" ]] && exit 22
+exit 0

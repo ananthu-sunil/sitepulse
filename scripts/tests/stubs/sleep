@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Tests must not really wait. Records requested sleeps for assertions.
+echo "sleep $*" >> /tmp/sleeps.log
+exit 0
