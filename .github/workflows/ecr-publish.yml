@@ -15,8 +15,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Validates the exact commit that is about to be published. It has no AWS
+  # access: no OIDC token (no id-token permission) and no AWS secrets are used.
+  # It also runs for manual dispatches from other branches, but those never
+  # reach the publish job.
+  validate:
+    name: Validate Commit
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        image: postgres:18.4
+        env:
+          POSTGRES_DB: sitepulse_test
+          POSTGRES_USER: sitepulse
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U sitepulse -d sitepulse_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The server and worker import @sitepulse/backend from its dist output, so
+      # it must be built before type-checking.
+      - name: Build backend
+        run: npm run build --workspace=@sitepulse/backend
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test
+        env:
+          DATABASE_TEST_URL: postgresql://sitepulse:postgres@localhost:5432/sitepulse_test
+
+      - name: Build production artifacts
+        run: npm run build
+
+      - name: Build server Docker image
+        run: docker build -f docker/server/Dockerfile -t sitepulse-server:validate .
+
+      - name: Build worker Docker image
+        run: docker build -f docker/worker/Dockerfile -t sitepulse-worker:validate .
+
+      - name: Build client Docker image
+        run: docker build -f docker/client/Dockerfile -t sitepulse-client:validate .
+
   publish:
     name: Build and Push Docker Images
+    needs: validate
+    # Publish only after validation succeeded, and only from main. The branch
+    # check also covers manual (workflow_dispatch) runs started from any other
+    # branch, which would otherwise publish.
+    if: ${{ success() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
 
     permissions:

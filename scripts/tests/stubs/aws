@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Fake AWS CLI for script tests. Never contacts AWS.
+echo "aws $*" >> /tmp/argv.log
+echo "aws $1 $2" >> /tmp/calls.log
+
+case "$1 $2" in
+  "ssm get-parameter")
+    echo "ssm" >> /tmp/ssm-calls.log
+    case "${MODE:-ok}" in
+      ssmfail) echo "An error occurred (AccessDeniedException)" >&2; exit 254 ;;
+      ssmempty) echo "None"; exit 0 ;;
+      ssmbad) echo "not-a-url"; exit 0 ;;
+      ssmflaky)
+        # Fail the first N calls, then succeed.
+        n=$(wc -l < /tmp/ssm-calls.log)
+        if (( n <= ${FLAKY_FAILURES:-3} )); then echo "Unable to locate credentials" >&2; exit 255; fi
+        printf '%s\n' "$FAKE_DB_URL"; exit 0 ;;
+      *) printf '%s\n' "$FAKE_DB_URL"; exit 0 ;;
+    esac ;;
+  "ecr get-login-password") echo "fake-token"; exit 0 ;;
+esac
+exit 0

@@ -6,6 +6,7 @@
   "description": "Shared SitePulse backend library",
   "exports": {
     "./config/database.js": "./dist/config/database.js",
+    "./config/database-url.js": "./dist/config/database-url.js",
     "./db/monitored-targets.js": "./dist/db/monitored-targets.js",
     "./db/scans.js": "./dist/db/scans.js",
     "./db/scan-history.js": "./dist/db/scan-history.js",

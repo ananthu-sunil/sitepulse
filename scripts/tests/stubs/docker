@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Fake docker for script tests. Records argv and the state of the secret file at
+# the moment each compose command runs. Never prints environment values.
+echo "docker $*" >> /tmp/argv.log
+sub="$1"
+
+STABLE=/run/sitepulse/database-url
+
+label() { # content label of a file: A, B, other
+  local f="$1" c
+  c="$(cat "$f" 2>/dev/null)"
+  if [[ "$c" == "$URL_A" ]]; then echo A; elif [[ "$c" == "$URL_B" ]]; then echo B; else echo other; fi
+}
+
+describe() { # file -> "meta=uid:gid:mode content=X" or "missing"
+  local f="$1"
+  if [[ -f "$f" ]]; then echo "meta=$(stat -c '%u:%g:%a' "$f") content=$(label "$f")"; else echo missing; fi
+}
+
+if [[ "$sub" == "compose" ]]; then
+  verb=""
+  for a in "$@"; do
+    case "$a" in config|pull|run|up|ps|logs|version) verb="$a" ;; esac
+  done
+  envleak="no"; [[ -n "${DATABASE_URL:-}" ]] && envleak="YES"
+  which="other"
+  [[ "${DATABASE_URL_SECRET_FILE:-}" == "$STABLE" ]] && which="stable"
+  [[ "${DATABASE_URL_SECRET_FILE:-}" == /run/sitepulse/.database-url.* ]] && which="candidate"
+  cands=$(find /run/sitepulse -maxdepth 1 -name '.database-url.*' 2>/dev/null | wc -l)
+  {
+    echo "docker compose $verb path=$which db_url_in_env=$envleak candidates=$cands"
+    echo "  referenced: $(describe "${DATABASE_URL_SECRET_FILE:-/nonexistent}")"
+    echo "  stable: $(describe $STABLE)"
+  } >> /tmp/calls.log
+  # Mirrors the real behaviour verified with Docker Compose v2.20.3, v2.24.7,
+  # v2.29.7, v2.35.1 and v5.8.1: `config` and `pull` accept a missing file-backed
+  # secret source, but creating a container (`run`, `up`) fails because the Docker
+  # daemon cannot bind-mount a path that does not exist.
+  if [[ "$verb" == "run" || "$verb" == "up" ]] &&
+     [[ -n "${DATABASE_URL_SECRET_FILE:-}" && ! -e "${DATABASE_URL_SECRET_FILE}" ]]; then
+    echo "Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: ${DATABASE_URL_SECRET_FILE}" >&2
+    exit 1
+  fi
+  case "$verb" in
+    version|config) exit 0 ;;
+    pull) [[ "${MODE:-}" == "pullfail" ]] && exit 1; exit 0 ;;
+    run)
+      [[ "${MODE:-}" == "hangmig" ]] && /bin/sleep 4
+      if [[ "${MODE:-}" == "migfail" ]]; then
+        echo "migration error connecting to $FAKE_DB_URL password=$FAKE_PW"
+        exit 1
+      fi
+      echo "Applied migration: 003"; exit 0 ;;
+    up) [[ "${MODE:-}" == "upfail" ]] && exit 1; exit 0 ;;
+    ps)
+      if [[ " $* " == *" -q "* ]]; then echo "cid-${*: -1}"; else echo "NAME STATUS"; fi
+      exit 0 ;;
+    logs) echo "log line leaking $FAKE_DB_URL and $FAKE_PW"; exit 0 ;;
+  esac
+  exit 0
+fi
+
+echo "docker $sub" >> /tmp/calls.log
+case "$sub" in
+  version) exit 0 ;;
+  login) cat >/dev/null; exit 0 ;;
+  run)
+    # docker run ... --entrypoint id <image> -u|-g
+    last="${*: -1}"
+    case "${MODE:-}" in
+      rootimage) echo 0; exit 0 ;;
+      uidmismatch)
+        if [[ " $* " == *"/worker:"* && "$last" == "-u" ]]; then echo 200; exit 0; fi ;;
+    esac
+    if [[ "$last" == "-u" ]]; then echo 100; else echo 101; fi
+    exit 0 ;;
+  inspect)
+    if [[ " $* " == *"Config.Env"* ]]; then
+      echo "NODE_ENV=production"
+      echo "DATABASE_URL_FILE=/run/secrets/database_url"
+      [[ "${MODE:-}" == "envleak" ]] && echo "DATABASE_URL=$FAKE_DB_URL"
+      exit 0
+    fi
+    echo running; exit 0 ;;
+esac
+exit 0

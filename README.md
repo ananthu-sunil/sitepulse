@@ -835,6 +835,319 @@ Only the generated frontend assets are copied into the final Nginx image.
 
 ---
 
+# Production Deployment (EC2 + Docker Compose)
+
+Production runs on a single EC2 host using `compose.prod.yml`. PostgreSQL is
+an external database (Amazon RDS); there is no database container.
+Deployments are executed by `scripts/deploy-production.sh`.
+
+## Database connection string (Parameter Store)
+
+The production `DATABASE_URL` is stored in AWS Systems Manager Parameter Store:
+
+| Setting | Value |
+|---|---|
+| Parameter name | `/sitepulse/production/database-url` |
+| Type | `SecureString` |
+| Value | A full `postgresql://user:password@host:5432/dbname?sslmode=require` URL |
+
+**Why SecureString:** the value contains the database password. A SecureString
+is encrypted at rest with AWS KMS, access is controlled and audited through IAM
+and CloudTrail, and the secret never has to exist in Git or in an image. Do not
+store it in `/etc/sitepulse/production.env`; the deployment script refuses to
+run if `DATABASE_URL` or `DATABASE_URL_FILE` is defined there.
+
+The parameter is created manually (or by infrastructure code that does not
+expose the password in state) and is never created by the deployment script.
+
+## How the secret reaches the containers
+
+```text
+SSM Parameter Store (SecureString, KMS)
+        |  aws ssm get-parameter --with-decryption   (EC2 instance role)
+        v
+deploy-production.sh / restore-database-secret.sh
+        |  shell variable only; written with the printf builtin, never on a command line
+        v
+/run/sitepulse/database-url        stable path, tmpfs, dir 0700, file 0400 (image user)
+        |  Docker Compose file-backed secret, read-only bind mount
+        v
+/run/secrets/database_url inside server, worker and migration containers
+        |  DATABASE_URL_FILE=/run/secrets/database_url
+        v
+application reads the file at startup
+```
+
+**Why not a Docker environment variable.** Environment variables are stored in
+the container configuration. Anyone who can talk to the Docker daemon can read
+them with `docker inspect`, and they are inherited by child processes and often
+appear in crash dumps. A file mount keeps the value out of container metadata.
+`docker inspect` shows only `DATABASE_URL_FILE` (a path) and the mount, never
+the URL. The deployment script checks this after rollout and fails the
+deployment if `DATABASE_URL` is present in any container environment.
+
+## Secret lifecycle
+
+The secret has one stable path, `/run/sitepulse/database-url`. Docker re-mounts
+a bind-mounted file by path every time a container starts, so that path must
+exist for as long as the services are supposed to be restartable. It is never
+edited or deleted in place.
+
+| Event | What happens to the secret file |
+|---|---|
+| First deployment | Staged as a candidate, checked by the migration, then renamed into place. |
+| Later deployment, same value | A new candidate replaces the file atomically. Containers are not recreated unnecessarily. |
+| Later deployment, changed value | The new value is staged next to the old file and the migration runs against it. Only if that succeeds is it renamed over the old file. The services are recreated (`--force-recreate`) because running containers hold the old file. |
+| Deployment fails before the swap (SSM, pull, user check, migration) | The existing secret file is untouched and the candidate is deleted. Running services are unchanged. |
+| Deployment fails after the swap (rollout, readiness) | The new secret file stays in place. Services may be a mix of releases; no automatic rollback. |
+| Container crash, `docker restart`, Docker daemon restart | The container re-mounts the same path and starts. |
+| Host reboot | `/run` is empty. `sitepulse-database-secret.service` runs `restore-database-secret.sh` **before** `docker.service` and recreates the file from SSM. |
+| Deployment killed with `SIGKILL` | Any leftover candidate (`.database-url.*`) is removed at the start of the next deployment or restore. The live file is never a candidate and is never removed. |
+
+**Why atomic replacement matters.** The new file is written next to the old one
+and moved over it with `rename(2)`, which is atomic. The path exists at every
+instant, and a reader sees either the complete old file or the complete new one,
+never a missing or partial file. Containers that already have the old file
+mounted keep working with it (it stays alive while mounted). They only see the
+new value when they are recreated or restarted.
+
+**Storage and permissions.**
+
+- `/run/sitepulse` is owned by `root` with mode `0700`. It must be memory
+  backed: both scripts check the filesystem type of that directory
+  (`stat -f -c %T`) and refuse to write the credential unless it is `tmpfs` or
+  `ramfs`. Amazon Linux 2023 and current Ubuntu mount `/run` as `tmpfs`, so the
+  credential is never written to the EBS volume. This is an assumption about the
+  host that the scripts enforce rather than trust.
+- The file is mode `0400`, owned by the numeric user and group the application
+  images run as (`id -u` and `id -g` inside the image, currently `100:101`).
+  Compose bind-mounts the file, so the container sees the host file's owner;
+  only that unprivileged user, and root, can read it. The deployment script
+  verifies both images agree and are not root.
+- The deploy script records two **non-secret** values on persistent storage in
+  `/var/lib/sitepulse`: the owner (`secret-owner`) and the AWS region
+  (`aws-region`). Boot recovery needs them before Docker, and therefore the
+  images, are available. The credential itself is never written to EBS.
+
+## Boot-time recovery
+
+`/run` is cleared by every reboot, and `restart: unless-stopped` containers are
+started by `docker.service`. The unit `deploy/systemd/sitepulse-database-secret.service`
+runs `scripts/restore-database-secret.sh` before `docker.service`:
+
+1. Reads the owner and region recorded by the last deployment. If none exist
+   (a host that has never deployed), it does nothing and succeeds.
+2. Waits for the deployment lock, so it cannot race a running deployment.
+3. Verifies tmpfs, then fetches the SecureString with the instance role,
+   retrying 12 times, 10 seconds apart, because the network and instance
+   credentials can lag after boot.
+4. Stages the file with the recorded owner and mode `0400` and renames it into
+   place.
+
+The script takes no arguments, passes the credential only through shell
+variables, and logs only the path, owner and mode.
+
+Install it once on the instance (this is a manual step; this repository does not
+provision the host):
+
+```bash
+sudo install -d -m 0755 /opt/sitepulse/scripts/lib
+sudo install -m 0755 scripts/deploy-production.sh scripts/restore-database-secret.sh /opt/sitepulse/scripts/
+sudo install -m 0644 scripts/lib/sitepulse-secret.sh /opt/sitepulse/scripts/lib/
+sudo install -m 0644 deploy/systemd/sitepulse-database-secret.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable sitepulse-database-secret.service
+```
+
+If recovery fails (for example SSM is unreachable for longer than the retries),
+systemd retries every 30 seconds, but `docker.service` is **not** held back, so
+the application containers can fail to start. Once the unit succeeds
+(`systemctl status sitepulse-database-secret`), start the containers with
+`docker start` on the stopped `sitepulse-*` containers, or run the deployment
+script again.
+
+To restore by hand: `sudo bash /opt/sitepulse/scripts/restore-database-secret.sh`.
+
+## Application behaviour
+
+The server, worker and migration CLI all resolve the connection string with one
+shared function (`resolveDatabaseUrl` in `backend/src/config/database-url.ts`):
+
+| `DATABASE_URL_FILE` | `DATABASE_URL` | Result |
+|---|---|---|
+| set, readable, non-empty | anything | The file is used. `DATABASE_URL` is ignored. |
+| set, but missing, unreadable, empty or not a URL | anything | Startup fails. There is no fallback to `DATABASE_URL`. |
+| unset or blank | set | `DATABASE_URL` is used (local development). |
+| unset or blank | unset | Startup fails. |
+
+Error messages name the file path and the error code only. They never include
+the file contents or the URL. Local development keeps working with a plain
+`DATABASE_URL` in `.env`. The applications read the file once at startup.
+
+## Security boundary
+
+A Docker Compose file secret is a plain bind mount, not encrypted storage. The
+protection is the combination of:
+
+- memory-backed storage (never on disk, gone at power-off),
+- directory mode `0700` and file mode `0400` owned by the container user,
+- an instance role that can read one parameter,
+- keeping the value out of Git, images, container metadata, command lines and logs.
+
+It does **not** protect against `root` on the host or anyone with access to the
+Docker daemon. They can read the file at any time (it now lives as long as the
+services), run `docker exec` into a container, or read process memory and
+`/proc/<pid>/environ`. The Docker daemon and host `root` are trusted components
+in this design. Access to the instance (SSM Session Manager, SSH) and to the
+Docker socket must therefore be restricted accordingly. A separately managed
+secret store or per-container credentials would be needed to change that trust
+boundary. Because the file is now long-lived, a rotated password only reaches
+running containers after the next deployment (or a container restart plus a
+fresh file).
+
+## IAM permissions required on the EC2 instance role
+
+The script uses the instance's own AWS identity. No access keys are used.
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "ssm:GetParameter",
+  "Resource": "arn:aws:ssm:<region>:<account-id>:parameter/sitepulse/production/database-url"
+}
+```
+
+- If the parameter is encrypted with a customer-managed KMS key, the role also
+  needs `kms:Decrypt` on that key. The default AWS managed key (`alias/aws/ssm`)
+  needs no extra grant.
+- ECR image pulls additionally need `ecr:GetAuthorizationToken` (on `*`) and
+  `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer` and
+  `ecr:BatchCheckLayerAvailability` on the three `sitepulse/*` repositories.
+
+## Host layout
+
+| Path | Purpose |
+|---|---|
+| `/opt/sitepulse/compose.prod.yml` | Production Compose file (required) |
+| `/etc/sitepulse/production.env` | Optional. Non-secret settings only, for example `SCAN_INTERVAL_MS`. Must be mode `600`. |
+| `/opt/sitepulse/scripts/` | `deploy-production.sh`, `restore-database-secret.sh` and `lib/sitepulse-secret.sh` (the scripts must stay together) |
+| `/etc/systemd/system/sitepulse-database-secret.service` | Boot-time secret recovery unit |
+| `/var/lock/sitepulse-deploy.lock` | Deployment lock file (created automatically) |
+| `/run/sitepulse/database-url` | The runtime secret. tmpfs, directory `root:root` `0700`, file `0400` owned by the image user (created automatically) |
+| `/var/lib/sitepulse/` | Non-secret recovery state: `secret-owner` and `aws-region` (persistent, created automatically) |
+
+Required host commands: `docker` (with the Compose plugin), `aws` (CLI v2),
+`curl`, `flock`, plus `grep`, `install`, `mktemp`, `mv`, `stat`, `chown` and
+`chmod` from coreutils. `/run` must be a `tmpfs`.
+
+## Script usage
+
+```text
+deploy-production.sh <release-sha> <aws-region> <ecr-registry>
+```
+
+| Argument | Format |
+|---|---|
+| `release-sha` | Full 40-character lowercase commit SHA. It must already be published to ECR as the image tag for `server`, `worker` and `client`. |
+| `aws-region` | For example `ap-south-2` |
+| `ecr-registry` | `<account-id>.dkr.ecr.<region>.amazonaws.com` |
+
+The script must run as root. Run it manually on the instance (for example from
+an SSM Session Manager session):
+
+```bash
+sudo bash /opt/sitepulse/scripts/deploy-production.sh \
+  "<40-char-sha>" "<aws-region>" "<account-id>.dkr.ecr.<aws-region>.amazonaws.com"
+```
+
+## What the script does
+
+1. Validates arguments, required commands, the Compose file and the optional
+   environment file. Nothing is changed.
+2. Takes an exclusive `flock` lock. If another deployment is running, it exits
+   immediately with an error and changes nothing.
+3. Verifies `/run/sitepulse` is `tmpfs` and removes leftover candidate files
+   from killed earlier runs.
+4. Reads the database URL from Parameter Store into a shell variable. It is
+   never placed on a command line, in an environment variable, or in a log.
+5. Validates the Compose configuration. The rendered configuration contains
+   only the file path.
+6. Logs in to ECR and pulls the `server`, `worker` and `client` images, reads
+   the non-root user they run as, and stages the secret as a candidate file
+   with that owner and mode `0400`. The existing secret file is untouched.
+7. Runs database migrations **using the candidate**. This proves the new
+   credential works before it replaces the file restarting containers rely on.
+   If migration fails, the candidate is deleted and the application and the
+   existing secret are untouched.
+8. Records the non-secret owner and region in `/var/lib/sitepulse`, then
+   atomically renames the candidate over `/run/sitepulse/database-url`.
+9. Starts `server`, `worker` and `client` (recreating them if the secret
+   changed), then verifies the containers are running, that none has
+   `DATABASE_URL` in its environment, and that `GET /api/ready` succeeds through
+   the client (nginx) on port 8080. The secret file is kept.
+
+Steps 1 to 7 do not modify running application containers or the existing
+secret. If the script fails at step 9 or later, it prints that the deployment
+failed **after rollout started**, together with container status and the last
+log lines (with the database URL redacted). There is no automatic rollback, and the script never
+deletes volumes or database data. To roll back, run the script again with the
+previous known-good SHA. Check that the migrations that were applied are
+compatible with the older release first.
+
+## Inspecting a failed deployment
+
+The script output (shown in your terminal, or in the SSM command output)
+states which step failed. `docker compose` commands need
+`DATABASE_URL_SECRET_FILE=/run/sitepulse/database-url` in the environment, so
+plain Docker commands are simpler for inspection:
+
+```bash
+docker ps -a --filter label=com.docker.compose.project=sitepulse
+docker logs --tail 100 <container-name>
+docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' <container-name>
+```
+
+Common causes:
+
+| Message | Likely cause |
+|---|---|
+| `Another deployment is already running` | A deployment is in progress. Wait for it, then retry. |
+| `Could not read /sitepulse/production/database-url` | Missing IAM permission, wrong region, or the parameter does not exist. |
+| `DATABASE_URL and DATABASE_URL_FILE must not be defined in ...` | Remove them from `/etc/sitepulse/production.env`. |
+| `/run is not memory backed` | The host's `/run` is not `tmpfs`. The script refuses to write the credential to disk. |
+| `... images run as root` / `different users` | The server or worker Dockerfile no longer ends in the same non-root `USER`. |
+| `DATABASE_URL_FILE could not be read` or `bind source path does not exist` (container will not start) | `/run/sitepulse/database-url` is missing, for example after a reboot where recovery failed. Check `systemctl status sitepulse-database-secret`, run `restore-database-secret.sh`, then `docker start` the containers. |
+| `Could not retrieve the database secret after 12 attempts` (journal of the recovery unit) | SSM unreachable at boot or the instance role lacks `ssm:GetParameter`. Fix it, then restart the unit. |
+| `Service ... has DATABASE_URL in its container environment` | A Compose change put the URL back into `environment:`. Remove it. |
+| `Image pull failed` | The SHA was not published to ECR, or the role lacks ECR permissions. |
+| `Database migration failed` | Check the database is reachable from the host and TLS is configured in the URL. |
+
+## Testing the deployment scripts
+
+The scripts are tested with fake `aws`, `docker` and `curl` binaries inside a
+throwaway Debian container, so nothing real is contacted. From the repository
+root:
+
+```bash
+docker run --rm --tmpfs /run:rw,mode=755 -v "$PWD:/repo:ro" debian:12-slim \
+  bash /repo/scripts/tests/run-script-tests.sh
+
+docker run --rm -v "$PWD:/repo:ro" debian:12-slim \
+  bash /repo/scripts/tests/run-script-tests.sh notmpfs
+```
+
+Static checks:
+
+```bash
+docker run --rm -v "$PWD/scripts:/mnt:ro" koalaman/shellcheck:stable -x --severity=style \
+  /mnt/deploy-production.sh /mnt/restore-database-secret.sh /mnt/lib/sitepulse-secret.sh
+```
+
+These tests do not replace a test on a real EC2 instance (real SSM, KMS, ECR,
+systemd boot ordering and a real reboot).
+
+---
+
 # Security Considerations
 
 SitePulse intentionally keeps secrets outside the repository.
