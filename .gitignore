@@ -21,3 +21,20 @@ Thumbs.db
 
 # IDE
 .vscode/
+
+# Terraform: never commit state, plans, provider downloads or local variables.
+# .terraform.lock.hcl IS committed on purpose (it pins provider versions).
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+*.tfvars.json
+!*.tfvars.example

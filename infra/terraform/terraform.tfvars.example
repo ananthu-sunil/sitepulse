@@ -1,0 +1,30 @@
+# Copy to terraform.tfvars (git-ignored) and edit. Do not put secrets here:
+# this configuration never needs one.
+
+# REQUIRED. No region is assumed. Replace the placeholder (it fails validation
+# on purpose until you do).
+aws_region = "REPLACE-WITH-YOUR-REGION"
+
+# REQUIRED to reach the app. Who may open http://<public-ip>:8080. The default
+# (empty) allows nobody. Use your own address, for example "198.51.100.7/32".
+# 203.0.113.0/24 below is a documentation range and is NOT your address.
+allowed_app_cidrs = ["203.0.113.10/32"]
+
+# Optional. Defaults are shown.
+# project_name = "sitepulse"
+# environment  = "production"
+# vpc_cidr     = "10.20.0.0/16"
+
+# instance_type       = "t3.small"   # must be x86_64 (not t4g/m6g/...)
+# root_volume_size_gb = 20
+
+# db_instance_class        = "db.t4g.micro"
+# db_engine_version        = "17"   # keep in step with the postgres image in the CI workflows
+# db_name                  = "sitepulse"
+# db_username              = "sitepulse"
+# db_allocated_storage_gb  = 20
+# db_backup_retention_days = 7
+# db_deletion_protection   = true
+# db_skip_final_snapshot   = false
+
+# tags = { Owner = "your-name" }
