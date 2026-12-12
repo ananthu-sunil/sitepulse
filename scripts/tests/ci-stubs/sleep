@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Shortens the polling pause so the tests run quickly. Deadlines in the script use real
+# elapsed time (bash $SECONDS), so they are still exercised for real.
+exec /bin/sleep 0.3

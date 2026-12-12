@@ -75,6 +75,39 @@ variable "allowed_app_cidrs" {
 }
 
 # ---------------------------------------------------------------------------
+# GitHub Actions deployment role
+# ---------------------------------------------------------------------------
+
+variable "github_oidc_subject_prefix" {
+  description = <<-EOT
+    The repository part of the GitHub OIDC "sub" claim that may assume the deployment
+    role. It must match what GitHub puts in the token. For a repository that uses
+    immutable subjects it contains the owner and repository IDs, for example
+    "repo:my-owner@123456/my-repo@789012". Find yours with:
+      gh api repos/<owner>/<repo>/actions/oidc/customization/sub
+    and use the value of "sub_claim_prefix". For a repository without that setting
+    it is simply "repo:<owner>/<repo>".
+  EOT
+  type        = string
+
+  validation {
+    condition     = can(regex("^repo:[A-Za-z0-9._-]+(@[0-9]+)?/[A-Za-z0-9._-]+(@[0-9]+)?$", var.github_oidc_subject_prefix))
+    error_message = "github_oidc_subject_prefix must look like repo:<owner>/<repo> or repo:<owner>@<id>/<repo>@<id>, with no wildcards."
+  }
+}
+
+variable "github_deploy_branch" {
+  description = "The only branch whose workflow runs may assume the deployment role."
+  type        = string
+  default     = "main"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._/-]+$", var.github_deploy_branch))
+    error_message = "github_deploy_branch must be a plain branch name without wildcards."
+  }
+}
+
+# ---------------------------------------------------------------------------
 # EC2
 # ---------------------------------------------------------------------------
 

@@ -54,3 +54,22 @@ output "database_url_parameter_name" {
   description = "SSM parameter the instance may read. Create it manually; see the README."
   value       = var.database_url_parameter_name
 }
+
+output "github_deploy_role_arn" {
+  description = "IAM role that GitHub Actions assumes (through OIDC) to deploy. Not a secret."
+  value       = aws_iam_role.github_deploy.arn
+}
+
+output "deploy_ssm_document_name" {
+  description = "Name of the SSM command document the deployment role may send."
+  value       = aws_ssm_document.deploy.name
+}
+
+output "github_actions_variables" {
+  description = "Values to set as GitHub repository VARIABLES (Settings > Secrets and variables > Actions > Variables). None of them is a secret."
+  value = {
+    AWS_DEPLOY_ROLE_ARN       = aws_iam_role.github_deploy.arn
+    SITEPULSE_INSTANCE_ID     = aws_instance.app.id
+    SITEPULSE_DEPLOY_DOCUMENT = aws_ssm_document.deploy.name
+  }
+}

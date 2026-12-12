@@ -842,6 +842,13 @@ Only the generated frontend assets are copied into the final Nginx image.
 
 # Production Deployment (EC2 + Docker Compose)
 
+> **Deployments are automated.** A push to `main` validates the code, publishes the
+> images to ECR and deploys that exact commit through AWS Systems Manager, using GitHub
+> OIDC and a dedicated least-privilege role. See
+> [docs/automated-deployment.md](docs/automated-deployment.md) for how it works, the
+> required GitHub variables, how to diagnose a failure and how to deploy by hand. The
+> sections below describe the deployment script that runs on the host.
+
 Production runs on a single EC2 host using `compose.prod.yml`. PostgreSQL is
 an external database (Amazon RDS); there is no database container.
 Deployments are executed by `scripts/deploy-production.sh`.
