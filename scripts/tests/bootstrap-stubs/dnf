@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Fake dnf. "Installing" a package makes the command it provides appear on PATH.
+echo "dnf $*" >> /tmp/dnf.log
+[[ "${MODE:-}" == "dnffail" ]] && { echo "Error: simulated dnf failure" >&2; exit 1; }
+
+if [[ "$1" == "install" ]]; then
+  for pkg in "${@:2}"; do
+    case "$pkg" in
+      -y) ;;
+      docker)       cmd=docker ;;
+      awscli-2)     cmd=aws ;;
+      curl-minimal) cmd=curl ;;
+      *)            cmd="" ;;
+    esac
+    [[ -n "$cmd" ]] && ln -sf "/stubs-all/$cmd" "/stubs-bin/$cmd"
+  done
+fi
+exit 0

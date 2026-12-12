@@ -1,0 +1,9 @@
+# Files that run on Linux (the EC2 host, containers, CI) must have LF line endings
+# even when checked out on Windows with core.autocrlf=true. A CRLF shell script
+# fails with "syntax error near unexpected token" and the bootstrap refuses to
+# install it.
+*.sh            text eol=lf
+*.service       text eol=lf
+compose*.yml    text eol=lf
+scripts/**      text eol=lf
+deploy/**       text eol=lf

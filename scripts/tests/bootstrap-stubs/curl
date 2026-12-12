@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Fake curl. Serves repository files for raw.githubusercontent.com URLs and a fake
+# Compose binary for the release URL. Never touches the network.
+output=""; url=""; proto_https=false
+while (( $# > 0 )); do
+  case "$1" in
+    --output) output="$2"; shift 2 ;;
+    --proto)  [[ "$2" == "=https" ]] && proto_https=true; shift 2 ;;
+    https://*|http://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+echo "curl $url" >> /tmp/curl.log
+
+[[ "$url" == https://* && "$proto_https" == true ]] || { echo "stub curl: refusing non-https or missing --proto =https: $url" >&2; exit 1; }
+
+REPO_ROOT="${REPO_ROOT:-/repo}"
+
+case "$url" in
+  https://raw.githubusercontent.com/*/*/*/*)
+    path="${url#https://raw.githubusercontent.com/}"; path="${path#*/*/*/}"   # drop owner/repo/sha/
+    [[ "${MISSING_PATH:-}" == "$path" ]] && { echo "curl: (22) 404" >&2; exit 22; }
+    if [[ "${EMPTY_PATH:-}" == "$path" ]]; then : > "$output"; exit 0; fi
+    if [[ "${SYNTAX_PATH:-}" == "$path" ]]; then printf 'if then fi (\n' > "$output"; exit 0; fi
+    if [[ "${BADUNIT_PATH:-}" == "$path" ]]; then
+      sed 's#^ExecStart=.*#ExecStart=/usr/bin/true#' "$REPO_ROOT/$path" > "$output"; exit 0
+    fi
+    cp "$REPO_ROOT/$path" "$output" ;;
+  https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-*)
+    if [[ "${COMPOSE_MODE:-}" == "mismatch" ]]; then echo "tampered binary" > "$output"
+    else printf 'fake docker-compose binary\n' > "$output"; fi ;;
+  *) echo "stub curl: unexpected URL: $url" >&2; exit 22 ;;
+esac

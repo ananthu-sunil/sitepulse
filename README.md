@@ -952,8 +952,12 @@ runs `scripts/restore-database-secret.sh` before `docker.service`:
 The script takes no arguments, passes the credential only through shell
 variables, and logs only the path, owner and mode.
 
-Install it once on the instance (this is a manual step; this repository does not
-provision the host):
+**Preferred:** `scripts/bootstrap-ec2.sh` does all of this for you (Docker, the
+Compose plugin, the directories, these files and enabling the unit), repeatably
+and without SSH, through AWS Systems Manager Run Command. See
+[docs/ec2-bootstrap.md](docs/ec2-bootstrap.md).
+
+To do the same by hand on the instance instead:
 
 ```bash
 sudo install -d -m 0755 /opt/sitepulse/scripts/lib
