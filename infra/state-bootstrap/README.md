@@ -55,8 +55,19 @@ terraform plan -out tfplan
 terraform apply tfplan
 ```
 
-Offline checks need no credentials: `terraform init -backend=false`, then `fmt`, `validate`
-and `test`. CI does not run this configuration.
+Offline checks need no credentials: `terraform init -backend=false`, then `fmt`, `validate`,
+`test` and the static guard `bash tests/check-static.sh`. CI does not run this configuration.
+
+## Tests
+
+- `tests/state-bootstrap.tftest.hcl` (mocked provider): bucket name, versioning, SSE-S3, Block Public
+  Access, ownership, `force_destroy`, the exact HTTPS-only Deny policy (effect, wildcard principal,
+  `s3:*`, bucket and object ARNs, `Bool aws:SecureTransport = false`, no Allow statement), and
+  rejection of bad bucket names and regions.
+- `tests/check-static.sh` (bash only): `prevent_destroy = true` inside the bucket's `lifecycle` block
+  (`terraform test` cannot see it), `force_destroy = false`, exactly the six resources above (so no
+  DynamoDB, NAT Gateway, KMS key or second bucket), no backend block, and the SitePulse tags.
+  It reads the source text, so it checks the code, not what AWS does.
 
 ## Protect and back up the local state
 
