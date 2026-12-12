@@ -10,23 +10,40 @@ the SSM parameter, or call any AWS API. Those are separate steps (see
 
 ## What it does
 
+The steps run in the order below. The first row is a **host prerequisite** and
+happens before anything from the SitePulse repository is downloaded; every other row
+is about SitePulse itself.
+
 | Step | Result |
 |---|---|
-| Packages | Installs only what is missing: `docker`, `awscli-2`, `curl-minimal`, `util-linux` (for `flock`). Nothing is upgraded. |
+| Host prerequisites (first) | Installs only the packages that are missing: `docker`, `awscli-2`, `curl-minimal`, `util-linux` (for `flock`). Nothing is upgraded. This happens **before** the deployment files are fetched or checked. |
 | Directories | `/opt/sitepulse`, `/opt/sitepulse/scripts`, `/opt/sitepulse/scripts/lib` (root, 0755); `/etc/sitepulse` (root, 0750); `/var/lib/sitepulse` (root, 0755). Existing contents are never touched. |
 | Docker Engine | Writes `/etc/docker/daemon.json` with log rotation (10 MB x 3 files per container) if the file does not exist, then enables and starts `docker.service`. An existing, different `daemon.json` is left alone with a warning. |
 | Compose v2 plugin | Installs Docker Compose **v5.8.1** to `/usr/local/lib/docker/cli-plugins/docker-compose`. The download is verified against a SHA-256 pinned in the script; a mismatch is refused. AL2023 has no Compose package. |
 | SitePulse files | Installs `compose.prod.yml`, `scripts/deploy-production.sh`, `scripts/restore-database-secret.sh`, `scripts/lib/sitepulse-secret.sh` under `/opt/sitepulse` and the systemd unit under `/etc/systemd/system`. Files are replaced only when their content, mode or owner differ, atomically. |
 | Boot recovery | Reloads systemd and **enables** `sitepulse-database-secret.service`. It is not started: the unit stays dormant (`ConditionPathExists=/var/lib/sitepulse/aws-region`) until the first deployment records that file. |
 
-Safety properties:
+Order of operations and what a failure leaves behind:
 
-- Everything is downloaded or copied to a private staging directory and checked
-  first: all five files present and non-empty, no CRLF line endings, the three
-  shell scripts pass `bash -n`, the unit runs `/opt/sitepulse/scripts/restore-database-secret.sh`.
-  If anything fails, **nothing is installed**.
-- It takes the same lock as the deployment script (`/var/lock/sitepulse-deploy.lock`)
-  and refuses to run while a deployment or secret restore is running.
+1. **Host prerequisites.** Missing packages are installed (see the first table row).
+2. **Lock.** It takes the same lock as the deployment script
+   (`/var/lock/sitepulse-deploy.lock`) and refuses to continue while a deployment or
+   secret restore is running.
+3. **Stage and validate the SitePulse files.** All five files are downloaded or
+   copied to a private staging directory and checked: present and non-empty, no CRLF
+   line endings, the three shell scripts pass `bash -n`, the unit runs
+   `/opt/sitepulse/scripts/restore-database-secret.sh`.
+4. **Install SitePulse and its runtime.** Directories, Docker configuration and
+   service, the Compose plugin (checksum-verified), the five files, and the unit.
+
+If step 3 fails, **no SitePulse file, directory, Docker configuration, Compose plugin
+or unit is installed**. Packages from step 1 stay installed: they are host
+prerequisites, not SitePulse files, and are harmless. If a later step fails (for
+example a Compose checksum mismatch), the steps that already finished stay in place;
+fix the cause and run the bootstrap again, which continues where it left off.
+
+Other safety properties:
+
 - It never touches `/etc/sitepulse/production.env`, `/var/lib/sitepulse/*` or
   `/run/sitepulse/*`.
 - It never restarts Docker while containers are running; it warns instead.
@@ -75,7 +92,22 @@ $Region     = "<your-region>"
 $InstanceId = "<ec2_instance_id>"
 $Repo       = "ananthu-sunil/sitepulse"
 $Sha        = (git rev-parse HEAD).Trim()     # the commit to install (full 40-character SHA)
-$PollSeconds = 5
+$PollSeconds        = 5      # seconds between status checks
+$PollTimeoutSeconds = 1200   # stop waiting after this long (the command itself is limited to 900 s)
+$LookupGraceSeconds = 60     # SSM can take a moment to know about a new command
+
+# Runs the AWS CLI and returns its exit code and combined output, so each call can be checked.
+function Invoke-Aws {
+  $saved = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $output = & aws @args 2>&1
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $saved
+  }
+  [pscustomobject]@{ Code = $code; Text = (($output | ForEach-Object { "$_" }) -join "`n").Trim() }
+}
 
 # ---- 2. Pre-flight: the instance is managed by SSM, and the commit is on GitHub. ----
 aws ssm describe-instance-information --region $Region `
@@ -96,33 +128,68 @@ curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 
 bash "$f" --ref @SHA@ --repo @REPO@
 '@
 $remote = $remote.Replace('@SHA@', $Sha).Replace('@REPO@', $Repo)
-
-# The parameters go in a JSON file, which avoids PowerShell/CLI quoting problems.
-# Write it without a byte-order mark: the AWS CLI rejects one.
 $params = @{
   commands         = @($remote -split "`r?`n" | Where-Object { $_ -ne '' })
   executionTimeout = @('900')
 }
+
+# ---- 4. Send it. The parameter file is always deleted, and a failed submission stops here. ----
+# The parameters go in a JSON file to avoid PowerShell/CLI quoting problems. It is written
+# without a byte-order mark, which the AWS CLI rejects.
 $paramFile = Join-Path ([System.IO.Path]::GetTempPath()) 'sitepulse-bootstrap-params.json'
-[System.IO.File]::WriteAllText($paramFile, ($params | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
-
-# ---- 4. Send it. ----
-$CommandId = aws ssm send-command --region $Region `
-  --instance-ids $InstanceId `
-  --document-name "AWS-RunShellScript" `
-  --comment "SitePulse EC2 bootstrap $($Sha.Substring(0,12))" `
-  --parameters "file://$paramFile" `
-  --query "Command.CommandId" --output text
+try {
+  [System.IO.File]::WriteAllText($paramFile, ($params | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+  $send = Invoke-Aws ssm send-command --region $Region `
+    --instance-ids $InstanceId `
+    --document-name "AWS-RunShellScript" `
+    --comment "SitePulse EC2 bootstrap $($Sha.Substring(0,12))" `
+    --parameters "file://$paramFile" `
+    --query "Command.CommandId" --output text
+} finally {
+  Remove-Item -LiteralPath $paramFile -Force -ErrorAction SilentlyContinue
+}
+if ($send.Code -ne 0) {
+  throw "aws ssm send-command failed (exit code $($send.Code)): $($send.Text)"
+}
+$CommandId = $send.Text
+if ($CommandId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+  throw "aws ssm send-command did not return a valid CommandId (got '$CommandId'). Check with: aws ssm list-commands --region $Region --instance-id $InstanceId"
+}
 "CommandId: $CommandId"
-Remove-Item $paramFile
 
-# ---- 5. Wait for it to finish (a first run takes a few minutes). ----
-do {
+# ---- 5. Wait for a final status, but not forever. ----
+# A lookup can fail briefly while SSM learns about the new command; that is tolerated for
+# $LookupGraceSeconds. Permission or ID errors stop immediately. The whole wait is capped
+# at $PollTimeoutSeconds. Success, Failed, TimedOut and Cancelled are final.
+$FinalStatuses = @('Success', 'Failed', 'TimedOut', 'Cancelled')
+$started   = Get-Date
+$deadline  = $started.AddSeconds($PollTimeoutSeconds)
+$Status    = ''
+$seenOnce  = $false
+$lastError = ''
+while ($true) {
+  $poll = Invoke-Aws ssm get-command-invocation --region $Region `
+    --command-id $CommandId --instance-id $InstanceId --query "Status" --output text
+  if ($poll.Code -eq 0) {
+    $seenOnce = $true
+    $Status = $poll.Text
+    "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $Status
+    if ($FinalStatuses -contains $Status) { break }
+  } else {
+    $lastError = $poll.Text
+    "{0}  status not available yet" -f (Get-Date -Format 'HH:mm:ss')
+    if ($lastError -match 'AccessDenied|ExpiredToken|InvalidCommandId|InvalidInstanceId|ValidationException') {
+      throw "Cannot read the status of command $CommandId. $lastError"
+    }
+    if (-not $seenOnce -and ((Get-Date) - $started).TotalSeconds -ge $LookupGraceSeconds) {
+      throw "Command $CommandId was not found on $InstanceId within $LookupGraceSeconds seconds. Last error: $lastError"
+    }
+  }
+  if ((Get-Date) -ge $deadline) {
+    throw "Timed out after $PollTimeoutSeconds seconds waiting for command $CommandId (last status '$Status'). It may still be running: aws ssm list-command-invocations --region $Region --command-id $CommandId --details"
+  }
   Start-Sleep -Seconds $PollSeconds
-  $Status = aws ssm get-command-invocation --region $Region `
-    --command-id $CommandId --instance-id $InstanceId --query "Status" --output text 2>$null
-  "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $Status
-} while ([string]::IsNullOrEmpty($Status) -or $Status -in @('Pending', 'InProgress', 'Delayed'))
+}
 
 # ---- 6. Results. ----
 aws ssm get-command-invocation --region $Region --command-id $CommandId --instance-id $InstanceId `
@@ -147,6 +214,21 @@ installed files):
 [bootstrap] Bootstrap complete. Nothing was pulled or deployed.
 ```
 
+What the block guarantees:
+
+- **A failed submission stops immediately.** The exit code of `aws ssm send-command`
+  is checked and the returned `CommandId` must be a valid GUID. Otherwise it throws
+  with the CLI's own error message, before any waiting starts.
+- **The temporary parameter file is always deleted**, including when the CLI fails.
+- **Waiting is bounded.** It never polls longer than `$PollTimeoutSeconds` (20
+  minutes). A lookup that fails right after sending (SSM has not registered the
+  command yet) is tolerated for `$LookupGraceSeconds` (60 seconds); after that, a
+  command ID that still cannot be found is reported as an error. Permission errors,
+  expired credentials and invalid IDs stop at once.
+- **Every final status is handled.** `Success`, `Failed`, `TimedOut` and `Cancelled`
+  end the wait. Anything other than `Success` makes the block throw after printing
+  the output and error text.
+
 Notes:
 
 - Run Command returns at most the **last 24,000 characters** of output. The
@@ -158,8 +240,8 @@ Notes:
 
 ### Check the host afterwards (read-only)
 
-Use the same pattern with this as the remote script (replace `$remote` and
-`$params`, then repeat steps 4 to 6):
+Use the same block, but in step 3 replace the `$remote` here-string with this one,
+then run steps 3 to 6:
 
 ```powershell
 $remote = @'
@@ -196,11 +278,17 @@ region under `/var/lib/sitepulse`.
 | Message or symptom | Meaning |
 |---|---|
 | `PingStatus` is `ConnectionLost` or the instance is not listed | The SSM agent cannot reach SSM. Check the instance role has `AmazonSSMManagedInstanceCore` and outbound 443 is open. |
-| `Could not download <file> at commit <sha>` | The commit is not on GitHub (404), or the instance cannot reach `raw.githubusercontent.com` over 443. Nothing was installed. |
+| `Could not download <file> at commit <sha>` | The commit is not on GitHub (404), or the instance cannot reach `raw.githubusercontent.com` over 443. No SitePulse file or directory was installed (host packages from the first step may have been). |
 | `--ref must be a full 40-character lowercase commit SHA` | A branch, tag or short SHA was given. Use `git rev-parse HEAD`. |
 | `has Windows (CRLF) line endings` | The files came from a Windows checkout. Use `--ref`, or a Linux checkout. The repository's `.gitattributes` keeps these files LF. |
 | `Docker Compose checksum mismatch` | The download did not match the SHA-256 pinned in the script. It was not installed. |
-| `A SitePulse deployment or secret restore is running` | Wait for it to finish and run the bootstrap again. |
+| `A SitePulse deployment or secret restore is running` | Wait for it to finish and run the bootstrap again. No SitePulse file was changed. |
+| `aws ssm send-command failed (exit code N): ...` | The command was not sent. The message is the AWS CLI's error, usually missing `ssm:SendCommand` permission, wrong region, or an instance ID that is not managed by SSM. |
+| `did not return a valid CommandId` | The CLI succeeded but returned no usable ID. Check `aws ssm list-commands --region <region> --instance-id <id>` before retrying. |
+| `Cannot read the status of command ...` | Missing `ssm:GetCommandInvocation` permission, expired credentials, or an invalid ID. Fix and look the command up by hand. |
+| `Command ... was not found on ... within 60 seconds` | The ID is wrong, or belongs to another instance or region. |
+| `Timed out after 1200 seconds waiting for command ...` | The command is still running (or stuck). Look it up with the `list-command-invocations` command in the message. |
+| `Bootstrap did not succeed: Failed` / `TimedOut` / `Cancelled` | The command ended unsuccessfully. Read the printed standard error and output. |
 | `WARNING: ... daemon.json already exists with different content` | Someone changed Docker's config. It was left as is; add the log-rotation settings yourself if you want them. |
 | `WARNING: Docker is running containers; restart it ...` | `daemon.json` was just created while containers run. Restart Docker at a convenient time to apply log rotation. |
 | Status `Failed`, exit code non-zero | Read the standard error output. The script prints one `ERROR:` line naming the problem. |
@@ -221,6 +309,17 @@ docker run --rm -v "$PWD/scripts:/mnt:ro" koalaman/shellcheck:stable -x --severi
   /mnt/bootstrap-ec2.sh /mnt/tests/run-bootstrap-tests.sh /mnt/tests/run-bootstrap-al2023-test.sh
 ```
 
-Not covered by these tests: a real EC2 instance with systemd, a real reboot, and
-Run Command itself. The PowerShell above was exercised against a local fake of the
-SSM API, not against AWS.
+The PowerShell block above is tested too. The test extracts it from this file and runs
+it against a local **fake of the SSM API** (needs Node.js and the AWS CLI), covering a successful run,
+a failed `send-command`, an empty `CommandId`, a temporary lookup failure, a
+`Failed` and a `TimedOut` command, a lookup that is denied, a command that is never
+found, and a polling timeout. Run it in both shells:
+
+```powershell
+pwsh -NoProfile -File scripts/tests/ssm/run-ssm-doc-tests.ps1                              # PowerShell 7
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/tests/ssm/run-ssm-doc-tests.ps1   # Windows PowerShell 5.1
+```
+
+Not covered by these tests: a real EC2 instance with systemd, a real reboot, and real
+AWS Systems Manager. The fake API checks how the PowerShell behaves, not what AWS
+returns in every situation.
