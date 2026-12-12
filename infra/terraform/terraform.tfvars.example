@@ -17,7 +17,16 @@ allowed_app_cidrs = ["203.0.113.10/32"]
 github_oidc_subject_prefix = "repo:example-owner@1/example-repo@2"
 # github_deploy_branch     = "main"
 
+# Where CloudWatch alarm notifications are emailed. AWS sends a confirmation email to this
+# address; notifications are only delivered after you click the link in it. Leave empty to
+# create the alarms without a subscriber. The value below is a placeholder.
+alert_email = "you@example.com"
+
 # Optional. Defaults are shown.
+# log_retention_days          = 14
+# alarm_cpu_threshold_percent = 80
+# rds_free_storage_alarm_gib  = 2
+
 # project_name = "sitepulse"
 # environment  = "production"
 # vpc_cidr     = "10.20.0.0/16"

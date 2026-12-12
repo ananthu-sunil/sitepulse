@@ -214,3 +214,55 @@ variable "db_skip_final_snapshot" {
   type        = bool
   default     = false
 }
+
+# ---------------------------------------------------------------------------
+# Observability (CloudWatch)
+# ---------------------------------------------------------------------------
+
+variable "log_retention_days" {
+  description = "How long CloudWatch keeps container logs. Storage is billed per GB-month, so shorter is cheaper."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.log_retention_days)
+    error_message = "log_retention_days must be one of the retention periods CloudWatch Logs supports (for example 7, 14, 30, 90)."
+  }
+}
+
+variable "alert_email" {
+  description = <<-EOT
+    Email address that receives CloudWatch alarm notifications. Leave empty to create
+    the alarms and the SNS topic without an email subscription. AWS sends a confirmation
+    email to this address and nothing is delivered until the link in it is clicked.
+  EOT
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.alert_email == "" || can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", var.alert_email))
+    error_message = "alert_email must be empty or a valid email address."
+  }
+}
+
+variable "alarm_cpu_threshold_percent" {
+  description = "CPU utilization (percent) above which the EC2 and RDS CPU alarms fire. Both alarms require 15 minutes (three 5-minute periods) above it."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.alarm_cpu_threshold_percent > 0 && var.alarm_cpu_threshold_percent <= 100
+    error_message = "alarm_cpu_threshold_percent must be between 1 and 100."
+  }
+}
+
+variable "rds_free_storage_alarm_gib" {
+  description = "The RDS free-storage alarm fires when free space stays below this many GiB."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.rds_free_storage_alarm_gib > 0
+    error_message = "rds_free_storage_alarm_gib must be greater than 0."
+  }
+}

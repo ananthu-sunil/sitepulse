@@ -76,3 +76,6 @@ jobs:
 
       - name: Build client Docker image
         run: docker build -f docker/client/Dockerfile -t sitepulse-client:ci .
+
+      - name: Check CloudWatch logging configuration
+        run: bash scripts/tests/check-observability.sh

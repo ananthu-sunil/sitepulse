@@ -1,4 +1,21 @@
 
+# CloudWatch Logs (awslogs driver). The log groups and the instance role's
+# logs:CreateLogStream/logs:PutLogEvents permissions are created by Terraform
+# (infra/terraform/observability.tf, iam.tf) and MUST be applied before this
+# file is installed on the host. Docker never creates groups
+# (awslogs-create-group=false); a missing group or permission makes the
+# container fail to start.
+# AWS_REGION is exported by scripts/deploy-production.sh. The cache-* options
+# keep a local json-file copy (10m x 3, same as the daemon.json rotation) so
+# `docker logs` and `docker compose logs` keep working for diagnostics.
+x-awslogs-options: &awslogs-options
+  awslogs-region: "${AWS_REGION:?Set AWS_REGION}"
+  awslogs-create-group: "false"
+  tag: "{{.Name}}/{{.ID}}"
+  mode: non-blocking
+  max-buffer-size: 4m
+  cache-max-size: 10m
+  cache-max-file: "3"
 services:
   migration:
     profiles: ["ops"]
@@ -10,6 +27,11 @@ services:
       - database_url
     command: ["node", "backend/dist/db/migrate-cli.js"]
     restart: "no"
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: "${CLOUDWATCH_LOG_GROUP_PREFIX:-/sitepulse/production}/migration"
 
   server:
     image: "${ECR_REGISTRY:?Set ECR_REGISTRY}/sitepulse/server:${RELEASE_SHA:?Set RELEASE_SHA}"
@@ -26,6 +48,11 @@ services:
       - "3000"
     restart: unless-stopped
     stop_grace_period: 30s
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: "${CLOUDWATCH_LOG_GROUP_PREFIX:-/sitepulse/production}/server"
     healthcheck:
       test:
         - CMD
@@ -47,6 +74,11 @@ services:
       - database_url
     restart: unless-stopped
     stop_grace_period: 30s
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: "${CLOUDWATCH_LOG_GROUP_PREFIX:-/sitepulse/production}/worker"
 
   client:
     image: "${ECR_REGISTRY:?Set ECR_REGISTRY}/sitepulse/client:${RELEASE_SHA:?Set RELEASE_SHA}"
@@ -56,6 +88,11 @@ services:
     ports:
       - "8080:80"
     restart: unless-stopped
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: "${CLOUDWATCH_LOG_GROUP_PREFIX:-/sitepulse/production}/client"
 
 # File-backed secret. Compose bind-mounts the file read-only at
 # /run/secrets/database_url. It is NOT encrypted; protection comes from the
