@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Fake docker. The bootstrap may only ask for versions and list containers. It must
+# never pull, run, log in or bring anything up; those calls are recorded as FORBIDDEN.
+echo "docker $*" >> /tmp/docker.log
+
+case "$1" in
+  --version) echo "Docker version 25.0.18, build stub"; exit 0 ;;
+  ps)        [[ -e /tmp/running-containers ]] && echo "abc123"; exit 0 ;;
+  compose)
+    shift
+    case "$1" in
+      version)
+        if [[ -x /usr/local/lib/docker/cli-plugins/docker-compose ]]; then
+          echo "Docker Compose version v5.8.1"; exit 0
+        fi
+        echo "docker: 'compose' is not a docker command." >&2; exit 1 ;;
+    esac ;;
+esac
+
+echo "FORBIDDEN docker $*" >> /tmp/docker.log
+echo "stub docker: unexpected command: docker $*" >&2
+exit 1

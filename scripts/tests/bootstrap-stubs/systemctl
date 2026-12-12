@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Fake systemctl with just enough state to test idempotency.
+STATE=/tmp/sysd
+mkdir -p "$STATE/enabled" "$STATE/active"
+echo "systemctl $*" >> /tmp/systemctl.log
+
+args=(); now=false
+for a in "$@"; do
+  case "$a" in
+    --quiet) ;;
+    --now)   now=true ;;
+    *)       args+=("$a") ;;
+  esac
+done
+verb="${args[0]:-}"; unit="${args[1]:-}"
+
+case "$verb" in
+  is-enabled) [[ -e "$STATE/enabled/$unit" ]]; exit $? ;;
+  is-active)  [[ -e "$STATE/active/$unit" ]];  exit $? ;;
+  enable)     touch "$STATE/enabled/$unit"; $now && touch "$STATE/active/$unit"; exit 0 ;;
+  restart)    touch "$STATE/active/$unit"; exit 0 ;;
+  daemon-reload) exit 0 ;;
+esac
+exit 0

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The bootstrap must never call AWS. Any call is recorded and tests assert none happened.
+echo "aws $*" >> /tmp/aws.log
+exit 0
