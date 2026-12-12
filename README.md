@@ -1162,7 +1162,7 @@ with the Docker `awslogs` driver, configured in `compose.prod.yml`:
   EC2 memory and disk metrics are not included: they need the CloudWatch Agent.
 
 **Order matters.** `deploy-production.sh` uses the `compose.prod.yml` already installed on the host, which
-only `scripts/bootstrap-ec2.sh` updates. Apply Terraform first (12 resources to add), confirm the email, then
+only `scripts/bootstrap-ec2.sh` updates. Apply Terraform first (13 resources to add), confirm the email, then
 re-run the bootstrap, then deploy. In `non-blocking` mode a missing group or permission does not stop
 containers, but their logs are not delivered (see `journalctl -u docker`). Full details, thresholds,
 costs and limits: [infra/terraform/README.md](infra/terraform/README.md#cloudwatch-observability).

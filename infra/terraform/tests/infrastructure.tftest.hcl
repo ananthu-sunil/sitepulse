@@ -749,6 +749,64 @@ run "sns_topic_and_email_subscription" {
   }
 }
 
+run "sns_topic_policy_lets_only_cloudwatch_alarms_of_this_project_publish" {
+  command = plan
+
+  override_resource {
+    target          = aws_sns_topic.alerts
+    override_during = plan
+    values = {
+      arn = "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    }
+  }
+
+
+  assert {
+    condition     = length(data.aws_iam_policy_document.alerts_topic.statement) == 1 && data.aws_iam_policy_document.alerts_topic.statement[0].effect == "Allow"
+    error_message = "The topic policy must have a single Allow statement."
+  }
+
+  assert {
+    condition     = length(data.aws_iam_policy_document.alerts_topic.statement[0].principals) == 1 && one(data.aws_iam_policy_document.alerts_topic.statement[0].principals).type == "Service" && one(data.aws_iam_policy_document.alerts_topic.statement[0].principals).identifiers == toset(["cloudwatch.amazonaws.com"])
+    error_message = "The only principal must be the service cloudwatch.amazonaws.com."
+  }
+
+  assert {
+    condition     = data.aws_iam_policy_document.alerts_topic.statement[0].actions == toset(["sns:Publish"])
+    error_message = "The only action must be sns:Publish."
+  }
+
+  assert {
+    condition     = data.aws_iam_policy_document.alerts_topic.statement[0].resources == toset(["arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"])
+    error_message = "The resource must be exactly the alerts topic ARN."
+  }
+
+  assert {
+    condition     = length(data.aws_iam_policy_document.alerts_topic.statement[0].condition) == 2 && { for c in data.aws_iam_policy_document.alerts_topic.statement[0].condition : c.variable => c }["aws:SourceAccount"].test == "StringEquals" && { for c in data.aws_iam_policy_document.alerts_topic.statement[0].condition : c.variable => c }["aws:SourceAccount"].values == tolist(["123456789012"])
+    error_message = "aws:SourceAccount must equal the current account ID."
+  }
+
+  assert {
+    condition     = { for c in data.aws_iam_policy_document.alerts_topic.statement[0].condition : c.variable => c }["aws:SourceArn"].test == "ArnLike" && { for c in data.aws_iam_policy_document.alerts_topic.statement[0].condition : c.variable => c }["aws:SourceArn"].values == tolist(["arn:aws:cloudwatch:eu-west-1:123456789012:alarm:sitepulse-production-*"])
+    error_message = "aws:SourceArn must be limited to this project's CloudWatch alarm ARN prefix."
+  }
+
+  assert {
+    condition     = aws_sns_topic_policy.alerts.arn == "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    error_message = "The topic policy must be attached to the alerts topic."
+  }
+
+  # Every alarm name starts with the prefix allowed above.
+  assert {
+    condition = alltrue([for a in [
+      aws_cloudwatch_metric_alarm.ec2_cpu_high,
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed,
+      aws_cloudwatch_metric_alarm.rds_cpu_high,
+      aws_cloudwatch_metric_alarm.rds_free_storage_low,
+    ] : startswith(a.alarm_name, "sitepulse-production-")])
+    error_message = "Every alarm name must match the SourceArn prefix of the topic policy."
+  }
+}
 run "no_email_subscription_without_an_address" {
   command = plan
 

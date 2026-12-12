@@ -41,4 +41,12 @@ for pat in aws_synthetics aws_lambda aws_cloudwatch_log_metric_filter aws_cloudw
 done
 grep -rEq '^\s*period\s*=\s*([1-9]|[1-5][0-9])\s*$' infra/terraform/observability.tf && bad "high-resolution alarm period (<60s)" || ok "no high-resolution periods"
 
+# SNS topic authorization: every alarm must wait for the topic policy, and the policy must
+# stay limited to CloudWatch (terraform test covers the policy contents, but cannot see depends_on).
+alarms="$(grep -c '^resource "aws_cloudwatch_metric_alarm"' infra/terraform/observability.tf)"
+deps="$(grep -c 'depends_on = \[aws_sns_topic_policy.alerts\]' infra/terraform/observability.tf)"
+if [[ "$alarms" -eq 4 && "$deps" -eq "$alarms" ]]; then ok "all $alarms alarms depend on aws_sns_topic_policy.alerts"; else bad "alarms=$alarms but depends_on aws_sns_topic_policy.alerts=$deps"; fi
+awk '/^resource "aws_cloudwatch_metric_alarm"/{r=$3} /depends_on = \[aws_sns_topic_policy.alerts\]/{d[r]=1} /^}/{r=""} END{for(k in d)c++; exit !(c==4)}' infra/terraform/observability.tf && ok "each alarm resource has its own depends_on" || bad "an alarm resource lacks depends_on aws_sns_topic_policy.alerts"
+check "SNS topic policy resource exists" grep -q '^resource "aws_sns_topic_policy" "alerts"' infra/terraform/observability.tf
+check "SNS topic policy principal is only cloudwatch.amazonaws.com" bash -c "[[ \$(grep -c 'identifiers *= *\[\"cloudwatch.amazonaws.com\"\]' infra/terraform/observability.tf) -eq 1 ]]"
 exit "$fail"

@@ -36,6 +36,41 @@ resource "aws_sns_topic" "alerts" {
   name = "${local.name}-alerts"
 }
 
+# Explicit authorization for CloudWatch alarms. Only the CloudWatch service may publish, only
+# for alarms in this account whose ARN starts with the project prefix. This replaces the
+# topic's default policy, so no other principal is granted access by the topic itself.
+# The alarm ARN is a prefix pattern (not a reference to the alarm resources) because the
+# alarms depend on this policy and a reference would be a dependency cycle.
+data "aws_iam_policy_document" "alerts_topic" {
+  statement {
+    sid       = "AllowCloudWatchAlarmsToPublish"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.alerts.arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${data.aws_partition.current.partition}:cloudwatch:${var.aws_region}:${data.aws_caller_identity.current.account_id}:alarm:${local.name}-*"]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "alerts" {
+  arn    = aws_sns_topic.alerts.arn
+  policy = data.aws_iam_policy_document.alerts_topic.json
+}
 # Email subscriptions start as "pending confirmation". AWS emails the address and no
 # alarm is delivered until the recipient clicks the confirmation link.
 resource "aws_sns_topic_subscription" "alerts_email" {
@@ -76,6 +111,8 @@ resource "aws_cloudwatch_metric_alarm" "ec2_cpu_high" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
+  # The topic must allow CloudWatch to publish before the alarm can use it.
+  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 # StatusCheckFailed is 1 when either the instance check or the system check fails. It is
@@ -95,6 +132,8 @@ resource "aws_cloudwatch_metric_alarm" "ec2_status_check_failed" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
+  # The topic must allow CloudWatch to publish before the alarm can use it.
+  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 resource "aws_cloudwatch_metric_alarm" "rds_cpu_high" {
@@ -112,6 +151,8 @@ resource "aws_cloudwatch_metric_alarm" "rds_cpu_high" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
+  # The topic must allow CloudWatch to publish before the alarm can use it.
+  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 # Storage fills slowly, so two 5-minute periods are enough and a breach is real.
@@ -130,6 +171,8 @@ resource "aws_cloudwatch_metric_alarm" "rds_free_storage_low" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
+  # The topic must allow CloudWatch to publish before the alarm can use it.
+  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 # ---------------------------------------------------------------------------

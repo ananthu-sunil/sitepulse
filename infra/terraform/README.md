@@ -38,7 +38,7 @@ Nothing here has been applied. Read the cost section before you run
 | `ec2.tf` | One Amazon Linux 2023 x86_64 instance, public IP, encrypted gp3 root volume, IMDSv2 required, no key pair. |
 | `rds.tf` | DB subnet group and one PostgreSQL instance: private, Single-AZ, encrypted, automated backups, password generated and managed by RDS in Secrets Manager. |
 | `github-deploy.tf` | The GitHub Actions **deployment** role (OIDC, `main` branch only) and the SSM command document `sitepulse-production-deploy` it may send to the instance. Reuses the account's existing GitHub OIDC provider. See [docs/automated-deployment.md](../../docs/automated-deployment.md). |
-| `observability.tf` | 4 CloudWatch log groups, the SNS alerts topic and email subscription, 4 alarms and one dashboard. See [CloudWatch observability](#cloudwatch-observability). |
+| `observability.tf` | 4 CloudWatch log groups, the SNS alerts topic, its access policy and the email subscription, 4 alarms and one dashboard. See [CloudWatch observability](#cloudwatch-observability). |
 | `outputs.tf` | VPC ID, instance ID and public IP, database address/port/endpoint, secret ARN, database name, deployment role ARN and the GitHub variable values. **Never a password.** |
 | `main.tf` | Account, partition, AZ and AMI lookups, shared name and tags. |
 | `tests/infrastructure.tftest.hcl` | Offline tests that check the properties above (see [Tests](#tests)). |
@@ -396,6 +396,14 @@ EC2 CPU has 5-minute data. A 20 GiB database with a 2 GiB alarm fires at 90 % fu
 Set `alert_email` in `terraform.tfvars`. After `apply`, AWS sends a "AWS Notification - Subscription
 Confirmation" email. **Alarms are not delivered until you click "Confirm subscription".** Check spam.
 Without confirmation the subscription stays `PendingConfirmation` and nothing is sent.
+The topic has an explicit access policy (`aws_sns_topic_policy.alerts`). It allows only the service
+principal `cloudwatch.amazonaws.com` to call `sns:Publish` on exactly this topic ARN, and only when
+`aws:SourceAccount` equals this account's ID and `aws:SourceArn` matches
+`arn:<partition>:cloudwatch:<region>:<account>:alarm:sitepulse-production-*`. The policy replaces the
+topic's default one, so the topic itself grants nothing else; the `ArnLike` pattern is a prefix
+rather than a list of the four alarms because the alarms depend on the policy (a reference would be a
+cycle). Each of the four alarms has `depends_on = [aws_sns_topic_policy.alerts]`, so the authorization
+exists before an alarm can use the topic. This adds one resource to the plan.
 The topic has no server-side encryption on purpose: the AWS managed SNS key does not allow
 CloudWatch alarms to publish.
 
@@ -407,10 +415,10 @@ checks, and RDS CPU, free storage and connections, with the alarm thresholds dra
 
 ### Expected Terraform changes
 
-Against the current stack: **12 to add, 0 to change, 0 to destroy** (4 log groups, 4 alarms, SNS topic,
-email subscription, dashboard, 1 role policy). Without `alert_email` it is 11 to add. If the plan
+Against the current stack: **13 to add, 0 to change, 0 to destroy** (4 log groups, 4 alarms, SNS topic,
+SNS topic policy, email subscription, dashboard, 1 role policy). Without `alert_email` it is 12 to add. If the plan
 changes or replaces the instance, database, network, security groups or the deployment role, it
-is not this change: stop and investigate. A read-only plan against the real account showed exactly this.
+is not this change: stop and investigate. 
 
 ### CloudWatch costs
 
@@ -445,7 +453,7 @@ The log groups and IAM permission must exist **before** the awslogs configuratio
 only `scripts/bootstrap-ec2.sh` refreshes it. Merging and deploying alone therefore changes nothing on
 the host. The safe order:
 
-1. Set `alert_email` in `terraform.tfvars`, run `terraform plan` and check for 12 to add and nothing else.
+1. Set `alert_email` in `terraform.tfvars`, run `terraform plan` and check for 13 to add and nothing else.
 2. `terraform apply` (manual).
 3. Confirm the SNS subscription email.
 4. Merge, then re-run the bootstrap on the instance via SSM (see [docs/ec2-bootstrap.md](../../docs/ec2-bootstrap.md)) so the new `compose.prod.yml` is installed.
@@ -476,7 +484,7 @@ provider. It needs no credentials and calls no AWS API. It checks that:
   in Terraform;
 - the custom IAM policy allows only `ssm:GetParameter` on exactly the one
   parameter, and only the SSM and ECR read-only managed policies are attached;
-- the log groups, retention, IAM log policy, alarm dimensions and thresholds, SNS topic and dashboard
+- the log groups, retention, IAM log policy, alarm dimensions and thresholds, SNS topic, the SNS topic policy (principal, action, topic ARN, account and alarm-ARN conditions) and dashboard
   (see [CloudWatch observability](#cloudwatch-observability));
 - an ARM instance type, a placeholder region, a bad VPC CIDR and a bad allowed
   CIDR are all rejected.
