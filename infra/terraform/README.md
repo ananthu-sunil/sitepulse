@@ -34,10 +34,11 @@ Nothing here has been applied. Read the cost section before you run
 |---|---|
 | `network.tf` | VPC, Internet Gateway, 1 public subnet, 2 private subnets in different AZs, public route table (default route to the IGW), private route table (no routes), associations. **No NAT Gateway.** |
 | `security-groups.tf` | `app` group: inbound 8080 from `allowed_app_cidrs` only; outbound 443, 80 and 5432 (to the database group). `database` group: inbound 5432 from the `app` group only. **No SSH rule.** |
-| `iam.tf` | EC2 role and instance profile with `AmazonSSMManagedInstanceCore`, `AmazonEC2ContainerRegistryReadOnly`, and one inline policy allowing `ssm:GetParameter` on a single parameter. |
+| `iam.tf` | EC2 role and instance profile with `AmazonSSMManagedInstanceCore`, `AmazonEC2ContainerRegistryReadOnly`, one inline policy allowing `ssm:GetParameter` on a single parameter, and one inline policy allowing only `logs:CreateLogStream` and `logs:PutLogEvents` on the four SitePulse log groups. |
 | `ec2.tf` | One Amazon Linux 2023 x86_64 instance, public IP, encrypted gp3 root volume, IMDSv2 required, no key pair. |
 | `rds.tf` | DB subnet group and one PostgreSQL instance: private, Single-AZ, encrypted, automated backups, password generated and managed by RDS in Secrets Manager. |
 | `github-deploy.tf` | The GitHub Actions **deployment** role (OIDC, `main` branch only) and the SSM command document `sitepulse-production-deploy` it may send to the instance. Reuses the account's existing GitHub OIDC provider. See [docs/automated-deployment.md](../../docs/automated-deployment.md). |
+| `observability.tf` | 4 CloudWatch log groups, the SNS alerts topic and email subscription, 4 alarms and one dashboard. See [CloudWatch observability](#cloudwatch-observability). |
 | `outputs.tf` | VPC ID, instance ID and public IP, database address/port/endpoint, secret ARN, database name, deployment role ARN and the GitHub variable values. **Never a password.** |
 | `main.tf` | Account, partition, AZ and AMI lookups, shared name and tags. |
 | `tests/infrastructure.tftest.hcl` | Offline tests that check the properties above (see [Tests](#tests)). |
@@ -132,6 +133,10 @@ so no AWS API is called.
 | `db_skip_final_snapshot` | `false` | Keeps a final snapshot (`<name>-postgres-final`) when the database is deleted. |
 | `github_oidc_subject_prefix` | **none, required** | The repository part of the GitHub OIDC `sub` claim allowed to assume the deployment role, for example `repo:<owner>@<id>/<repo>@<id>`. Get it with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub` (`sub_claim_prefix`). No wildcards. |
 | `github_deploy_branch` | `main` | The only branch whose workflow runs may assume the deployment role. |
+| `log_retention_days` | `14` | Retention of the four container log groups. Must be a value CloudWatch Logs supports. |
+| `alert_email` | `""` | Address that receives alarm emails. Empty creates no subscription and plan prints a warning. Set it in `terraform.tfvars` (git-ignored), never in a committed file. |
+| `alarm_cpu_threshold_percent` | `80` | CPU threshold for the EC2 and RDS CPU alarms. |
+| `rds_free_storage_alarm_gib` | `2` | The free-storage alarm fires below this many GiB. |
 | `tags` | `{}` | Extra tags on everything. |
 
 Find your public address: `curl https://checkip.amazonaws.com`, then use
@@ -326,6 +331,136 @@ data. If you want local and production to match, create a fresh volume
 deliberately (back up first) in a separate change. Until then, a feature that
 works locally on 18 must also work on 17: CI is the check that catches this.
 
+## CloudWatch observability
+
+Container logs, four alarms, an email notification and one dashboard. Everything is
+standard-resolution and uses only what AWS publishes for free (see [costs](#cloudwatch-costs)).
+
+```text
+ containers (server, worker, client, migration)
+     | Docker awslogs driver (instance role: CreateLogStream + PutLogEvents only)
+     v
+ CloudWatch log groups /sitepulse/production/<service>   retention 14 days
+
+ EC2 and RDS standard metrics --> 4 alarms --> SNS topic sitepulse-production-alerts --> email
+                              \-> dashboard sitepulse-production-overview
+```
+
+### Log groups
+
+| Log group | Container |
+|---|---|
+| `/sitepulse/production/server` | API server |
+| `/sitepulse/production/worker` | Scan worker |
+| `/sitepulse/production/client` | Nginx |
+| `/sitepulse/production/migration` | Database migration run before each deployment |
+
+Names follow `/<project_name>/<environment>/<service>`. Terraform creates the groups. `compose.prod.yml`
+sets `awslogs-create-group: "false"`, so Docker never creates one, and the instance role has no
+`logs:CreateLogGroup`. `compose.prod.yml` takes the region from `AWS_REGION`, which
+`scripts/deploy-production.sh` already exports. If you change `project_name` or `environment`, set
+`CLOUDWATCH_LOG_GROUP_PREFIX` in `/etc/sitepulse/production.env` to match.
+
+The existing Docker `json-file` rotation (10 MB x 3 in `/etc/docker/daemon.json`) still applies. With
+the awslogs driver Docker keeps a local copy of each container's output (`cache-max-size: 10m`,
+`cache-max-file: 3`), so `docker logs` and the `docker compose logs` calls in the deployment
+diagnostics keep working. `mode: non-blocking` with a 4 MB buffer stops a slow or unreachable
+CloudWatch from blocking the application; the cost is that logs can be dropped when the buffer fills.
+Do not log secrets: the application does not log the database URL, and the log groups are readable by
+anyone with `logs:GetLogEvents` in the account.
+
+### IAM
+
+`aws_iam_role_policy.cloudwatch_logs` is added to the existing instance role. It allows only
+`logs:CreateLogStream` and `logs:PutLogEvents`, and only on log streams of the four groups. The
+SSM, ECR and database-parameter permissions are unchanged. No managed policy is added.
+
+### Alarms
+
+All alarms notify the SNS topic when they go to ALARM and when they return to OK. Missing data does
+not trigger an alarm.
+
+| Alarm | Metric (statistic) | Fires when | Evaluation |
+|---|---|---|---|
+| `sitepulse-production-ec2-cpu-high` | `AWS/EC2` `CPUUtilization` (average) | above 80 % | 3 of 3 periods of 5 min |
+| `sitepulse-production-ec2-status-check-failed` | `AWS/EC2` `StatusCheckFailed` (maximum) | above 0 | 2 of 2 periods of 1 min |
+| `sitepulse-production-rds-cpu-high` | `AWS/RDS` `CPUUtilization` (average) | above 80 % | 3 of 3 periods of 5 min |
+| `sitepulse-production-rds-free-storage-low` | `AWS/RDS` `FreeStorageSpace` (average) | below 2 GiB | 2 of 2 periods of 5 min |
+
+The dimensions are `InstanceId = aws_instance.app.id` and `DBInstanceIdentifier =
+aws_db_instance.main.identifier`, taken from the real resources. EC2 detailed monitoring is off, so
+EC2 CPU has 5-minute data. A 20 GiB database with a 2 GiB alarm fires at 90 % full.
+
+### Notifications: confirm the subscription
+
+Set `alert_email` in `terraform.tfvars`. After `apply`, AWS sends a "AWS Notification - Subscription
+Confirmation" email. **Alarms are not delivered until you click "Confirm subscription".** Check spam.
+Without confirmation the subscription stays `PendingConfirmation` and nothing is sent.
+The topic has no server-side encryption on purpose: the AWS managed SNS key does not allow
+CloudWatch alarms to publish.
+
+### Dashboard
+
+`terraform output cloudwatch_dashboard_url` prints the console link (sign in to the AWS account first), or open
+CloudWatch > Dashboards > `sitepulse-production-overview`. It shows EC2 CPU, network in/out and status
+checks, and RDS CPU, free storage and connections, with the alarm thresholds drawn as lines.
+
+### Expected Terraform changes
+
+Against the current stack: **12 to add, 0 to change, 0 to destroy** (4 log groups, 4 alarms, SNS topic,
+email subscription, dashboard, 1 role policy). Without `alert_email` it is 11 to add. If the plan
+changes or replaces the instance, database, network, security groups or the deployment role, it
+is not this change: stop and investigate. A read-only plan against the real account showed exactly this.
+
+### CloudWatch costs
+
+Approximate US list prices, for orientation only. Check the [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/)
+page for your region.
+
+| Item | Assumption | About per month |
+|---|---|---|
+| Log ingestion | The worker logs one line every 5 s, roughly 25 MB a month for all containers | cents (about 0.50 to 0.70 per GB) |
+| Log storage | 14 days of the above | under 0.01 (0.03 per GB-month) |
+| 4 standard alarms | 0.10 each | 0.40 |
+| Dashboard | First 3 dashboards free | 0 |
+| SNS email | First 1,000 email notifications free | 0 |
+| **Total** | | **well under 1** |
+
+Log volume depends on how much the application logs. If you scan many targets, or add debug logging, ingestion
+is the only item that grows. Alarms and the dashboard have a fixed cost. The configuration deliberately
+has no high-resolution metrics, custom metrics, metric filters, Logs Insights queries, Synthetics canaries,
+Lambda functions or CloudWatch Agent; `scripts/tests/check-observability.sh` fails if one is added.
+Some of these costs may fall under the account's Free Tier.
+
+### Not covered
+
+EC2 **memory and disk (filesystem) usage are not standard EC2 metrics**. Collecting them needs the
+CloudWatch Agent plus extra IAM and configuration, which this milestone does not include, so there
+are no memory or disk alarms. RDS `FreeStorageSpace` covers the database disk only.
+
+### Deployment prerequisites and order
+
+The log groups and IAM permission must exist **before** the awslogs configuration reaches the host.
+`deploy-production.sh` runs the compose file already installed at `/opt/sitepulse/compose.prod.yml`;
+only `scripts/bootstrap-ec2.sh` refreshes it. Merging and deploying alone therefore changes nothing on
+the host. The safe order:
+
+1. Set `alert_email` in `terraform.tfvars`, run `terraform plan` and check for 12 to add and nothing else.
+2. `terraform apply` (manual).
+3. Confirm the SNS subscription email.
+4. Merge, then re-run the bootstrap on the instance via SSM (see [docs/ec2-bootstrap.md](../../docs/ec2-bootstrap.md)) so the new `compose.prod.yml` is installed.
+5. Deploy. Check that streams appear in the four log groups.
+
+Failure behaviour, verified with the real Docker 25.0 daemon against a fake CloudWatch endpoint (not
+against AWS): the driver only calls `CreateLogStream` and `PutLogEvents`, and `docker logs` keeps
+working. In `non-blocking` mode, a missing group or missing permission does **not** stop the container
+from starting. Logs are silently not delivered and the error is only in the Docker daemon log
+(`journalctl -u docker`). In blocking mode the container would fail to start. If streams do not appear,
+check the group names, the IAM policy and `AWS_REGION`. Also, every `docker compose` command that
+renders `compose.prod.yml` now needs `AWS_REGION` set, otherwise it stops with "Set AWS_REGION".
+Real delivery to AWS, IAM enforcement, SNS email delivery and the dashboard are **not verified until
+you apply**.
+
 ## Tests
 
 `terraform test` runs `tests/infrastructure.tftest.hcl` against a **mocked** AWS
@@ -341,6 +476,8 @@ provider. It needs no credentials and calls no AWS API. It checks that:
   in Terraform;
 - the custom IAM policy allows only `ssm:GetParameter` on exactly the one
   parameter, and only the SSM and ECR read-only managed policies are attached;
+- the log groups, retention, IAM log policy, alarm dimensions and thresholds, SNS topic and dashboard
+  (see [CloudWatch observability](#cloudwatch-observability));
 - an ARM instance type, a placeholder region, a bad VPC CIDR and a bad allowed
   CIDR are all rejected.
 

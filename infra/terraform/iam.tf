@@ -48,6 +48,27 @@ resource "aws_iam_role_policy" "database_url_parameter" {
   policy = data.aws_iam_policy_document.database_url_parameter.json
 }
 
+# Docker's awslogs log driver runs inside dockerd on the host and uses this role to ship
+# container logs. It needs exactly two actions, only on the streams of the four SitePulse
+# log groups. There is no logs:CreateLogGroup (Terraform owns the groups), no
+# logs:DescribeLogGroups and no wildcard group.
+data "aws_iam_policy_document" "cloudwatch_logs" {
+  statement {
+    sid     = "WriteContainerLogsToSitePulseLogGroups"
+    actions = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = [
+      for name in sort(keys(aws_cloudwatch_log_group.app)) :
+      "arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:${aws_cloudwatch_log_group.app[name].name}:log-stream:*"
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cloudwatch_logs" {
+  name   = "write-container-logs"
+  role   = aws_iam_role.ec2.name
+  policy = data.aws_iam_policy_document.cloudwatch_logs.json
+}
+
 resource "aws_iam_instance_profile" "ec2" {
   name = "${local.name}-ec2"
   role = aws_iam_role.ec2.name

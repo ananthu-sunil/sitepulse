@@ -51,6 +51,7 @@ variables {
   aws_region                 = "eu-west-1"
   allowed_app_cidrs          = ["203.0.113.10/32", "198.51.100.0/24"]
   github_oidc_subject_prefix = "repo:example-owner@111/example-repo@222"
+  alert_email                = "alerts@example.com"
 }
 
 run "network_has_no_nat_and_private_database_subnets" {
@@ -479,4 +480,372 @@ run "wildcard_branch_is_rejected" {
   }
 
   expect_failures = [var.github_deploy_branch]
+}
+
+# ---------------------------------------------------------------------------
+# CloudWatch observability
+# ---------------------------------------------------------------------------
+
+run "log_groups_exist_per_container_with_14_day_retention" {
+  command = plan
+
+  assert {
+    condition = jsonencode(sort([for g in aws_cloudwatch_log_group.app : g.name])) == jsonencode([
+      "/sitepulse/production/client",
+      "/sitepulse/production/migration",
+      "/sitepulse/production/server",
+      "/sitepulse/production/worker",
+    ])
+    error_message = "There must be exactly one log group each for server, worker, client and migration."
+  }
+
+  assert {
+    condition     = alltrue([for g in aws_cloudwatch_log_group.app : g.retention_in_days == 14])
+    error_message = "Every log group must keep logs for 14 days."
+  }
+
+  assert {
+    condition     = alltrue([for g in aws_cloudwatch_log_group.app : g.kms_key_id == null])
+    error_message = "Log groups must not use a customer KMS key (cost control)."
+  }
+}
+
+run "log_retention_is_configurable_and_only_accepts_supported_values" {
+  command = plan
+
+  variables {
+    log_retention_days = 30
+  }
+
+  assert {
+    condition     = alltrue([for g in aws_cloudwatch_log_group.app : g.retention_in_days == 30])
+    error_message = "log_retention_days must change the retention of every log group."
+  }
+}
+
+run "unsupported_log_retention_is_rejected" {
+  command = plan
+
+  variables {
+    log_retention_days = 10
+  }
+
+  expect_failures = [var.log_retention_days]
+}
+
+run "instance_role_can_only_create_streams_and_write_events_in_the_four_log_groups" {
+  command = plan
+
+  assert {
+    condition     = length(data.aws_iam_policy_document.cloudwatch_logs.statement) == 1
+    error_message = "The CloudWatch policy must have a single statement."
+  }
+
+  assert {
+    condition     = data.aws_iam_policy_document.cloudwatch_logs.statement[0].actions == toset(["logs:CreateLogStream", "logs:PutLogEvents"])
+    error_message = "Only logs:CreateLogStream and logs:PutLogEvents may be granted (no CreateLogGroup, no Describe*, no wildcard)."
+  }
+
+  assert {
+    condition = jsonencode(sort(tolist(data.aws_iam_policy_document.cloudwatch_logs.statement[0].resources))) == jsonencode([
+      "arn:aws:logs:eu-west-1:123456789012:log-group:/sitepulse/production/client:log-stream:*",
+      "arn:aws:logs:eu-west-1:123456789012:log-group:/sitepulse/production/migration:log-stream:*",
+      "arn:aws:logs:eu-west-1:123456789012:log-group:/sitepulse/production/server:log-stream:*",
+      "arn:aws:logs:eu-west-1:123456789012:log-group:/sitepulse/production/worker:log-stream:*",
+    ])
+    error_message = "The role may only write to the log streams of the four SitePulse log groups."
+  }
+
+  assert {
+    condition     = !anytrue([for r in data.aws_iam_policy_document.cloudwatch_logs.statement[0].resources : r == "*" || strcontains(r, "log-group:*") || strcontains(r, "log-group::")])
+    error_message = "No wildcard log group or resource is allowed."
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.cloudwatch_logs.role == "sitepulse-production-ec2"
+    error_message = "The CloudWatch permissions must extend the existing EC2 instance role."
+  }
+
+  # Existing permissions are untouched.
+  assert {
+    condition     = aws_iam_role_policy_attachment.ssm_core.role == "sitepulse-production-ec2" && aws_iam_role_policy_attachment.ecr_read.role == "sitepulse-production-ec2" && aws_iam_role_policy.database_url_parameter.name == "read-database-url-parameter"
+    error_message = "The existing SSM, ECR and database-parameter permissions must remain."
+  }
+}
+
+run "ec2_alarms_use_the_instance_dimension_and_notify_the_topic" {
+  command = plan
+
+  override_resource {
+    target          = aws_instance.app
+    override_during = plan
+    values = {
+      id = "i-0123456789abcdef0"
+    }
+  }
+
+  override_resource {
+    target          = aws_sns_topic.alerts
+    override_during = plan
+    values = {
+      arn = "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    }
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.alarm_name == "sitepulse-production-ec2-cpu-high" &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.namespace == "AWS/EC2" &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.metric_name == "CPUUtilization" &&
+      jsonencode(aws_cloudwatch_metric_alarm.ec2_cpu_high.dimensions) == jsonencode({ InstanceId = "i-0123456789abcdef0" })
+    )
+    error_message = "The EC2 CPU alarm must watch CPUUtilization of the Terraform-managed instance."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.threshold == 80 &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.statistic == "Average" &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.period == 300 &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.evaluation_periods == 3 &&
+      aws_cloudwatch_metric_alarm.ec2_cpu_high.datapoints_to_alarm == 3
+    )
+    error_message = "The EC2 CPU alarm must fire above 80% after three consecutive 5-minute averages."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.alarm_name == "sitepulse-production-ec2-status-check-failed" &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.namespace == "AWS/EC2" &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.metric_name == "StatusCheckFailed" &&
+      jsonencode(aws_cloudwatch_metric_alarm.ec2_status_check_failed.dimensions) == jsonencode({ InstanceId = "i-0123456789abcdef0" }) &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.statistic == "Maximum" &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.period == 60 &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.evaluation_periods == 2 &&
+      aws_cloudwatch_metric_alarm.ec2_status_check_failed.datapoints_to_alarm == 2
+    )
+    error_message = "The status check alarm must fire when StatusCheckFailed is above 0 for two consecutive minutes."
+  }
+
+  assert {
+    condition = alltrue([
+      for a in [aws_cloudwatch_metric_alarm.ec2_cpu_high, aws_cloudwatch_metric_alarm.ec2_status_check_failed] :
+      jsonencode(tolist(a.alarm_actions)) == jsonencode(["arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"]) &&
+      jsonencode(tolist(a.ok_actions)) == jsonencode(["arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"]) &&
+      a.treat_missing_data == "notBreaching"
+    ])
+    error_message = "EC2 alarms must notify the alerts topic on ALARM and OK, and not treat missing data as a breach."
+  }
+}
+
+run "rds_alarms_use_the_database_dimension_and_the_right_thresholds" {
+  command = plan
+
+  override_resource {
+    target          = aws_sns_topic.alerts
+    override_during = plan
+    values = {
+      arn = "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    }
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.rds_cpu_high.alarm_name == "sitepulse-production-rds-cpu-high" &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.namespace == "AWS/RDS" &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.metric_name == "CPUUtilization" &&
+      jsonencode(aws_cloudwatch_metric_alarm.rds_cpu_high.dimensions) == jsonencode({ DBInstanceIdentifier = "sitepulse-production-postgres" }) &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.threshold == 80 &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.period == 300 &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.evaluation_periods == 3 &&
+      aws_cloudwatch_metric_alarm.rds_cpu_high.datapoints_to_alarm == 3
+    )
+    error_message = "The RDS CPU alarm must fire above 80% for three consecutive 5-minute periods on the Terraform-managed database."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.alarm_name == "sitepulse-production-rds-free-storage-low" &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.namespace == "AWS/RDS" &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.metric_name == "FreeStorageSpace" &&
+      jsonencode(aws_cloudwatch_metric_alarm.rds_free_storage_low.dimensions) == jsonencode({ DBInstanceIdentifier = "sitepulse-production-postgres" }) &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.threshold == 2147483648 &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.period == 300 &&
+      aws_cloudwatch_metric_alarm.rds_free_storage_low.evaluation_periods == 2
+    )
+    error_message = "The free-storage alarm must fire when free space is below 2 GiB (2147483648 bytes) for two consecutive periods."
+  }
+
+  assert {
+    condition = alltrue([
+      for a in [aws_cloudwatch_metric_alarm.rds_cpu_high, aws_cloudwatch_metric_alarm.rds_free_storage_low] :
+      jsonencode(tolist(a.alarm_actions)) == jsonencode(["arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"]) &&
+      jsonencode(tolist(a.ok_actions)) == jsonencode(["arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"]) &&
+      a.treat_missing_data == "notBreaching"
+    ])
+    error_message = "RDS alarms must notify the alerts topic on ALARM and OK, and not treat missing data as a breach."
+  }
+}
+
+run "alarm_thresholds_are_configurable" {
+  command = plan
+
+  variables {
+    alarm_cpu_threshold_percent = 90
+    rds_free_storage_alarm_gib  = 5
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.ec2_cpu_high.threshold == 90 && aws_cloudwatch_metric_alarm.rds_cpu_high.threshold == 90 && aws_cloudwatch_metric_alarm.rds_free_storage_low.threshold == 5368709120
+    error_message = "The CPU and free-storage thresholds must follow the variables."
+  }
+}
+
+run "invalid_alarm_thresholds_are_rejected" {
+  command = plan
+
+  variables {
+    alarm_cpu_threshold_percent = 150
+    rds_free_storage_alarm_gib  = 0
+  }
+
+  expect_failures = [var.alarm_cpu_threshold_percent, var.rds_free_storage_alarm_gib]
+}
+
+run "sns_topic_and_email_subscription" {
+  command = plan
+
+  override_resource {
+    target          = aws_sns_topic.alerts
+    override_during = plan
+    values = {
+      arn = "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    }
+  }
+
+  assert {
+    condition     = aws_sns_topic.alerts.name == "sitepulse-production-alerts"
+    error_message = "The alerts topic must be named sitepulse-production-alerts."
+  }
+
+  assert {
+    condition     = length(aws_sns_topic_subscription.alerts_email) == 1
+    error_message = "A non-empty alert_email must create exactly one subscription."
+  }
+
+  assert {
+    condition     = aws_sns_topic_subscription.alerts_email[0].protocol == "email" && aws_sns_topic_subscription.alerts_email[0].endpoint == "alerts@example.com" && aws_sns_topic_subscription.alerts_email[0].topic_arn == "arn:aws:sns:eu-west-1:123456789012:sitepulse-production-alerts"
+    error_message = "The subscription must be an email subscription to alert_email on the alerts topic."
+  }
+
+  assert {
+    condition     = aws_sns_topic.alerts.kms_master_key_id == null
+    error_message = "The topic must not use the AWS managed SNS key: CloudWatch alarms cannot publish to it."
+  }
+}
+
+run "no_email_subscription_without_an_address" {
+  command = plan
+
+  variables {
+    alert_email = ""
+  }
+
+  # The "alert_email_is_set" check warns that nobody will be notified. It is expected here.
+  expect_failures = [check.alert_email_is_set]
+
+  assert {
+    condition     = length(aws_sns_topic_subscription.alerts_email) == 0
+    error_message = "An empty alert_email must not create a subscription."
+  }
+
+  assert {
+    condition     = aws_sns_topic.alerts.name == "sitepulse-production-alerts"
+    error_message = "The topic must still exist so alarms have somewhere to publish."
+  }
+}
+
+run "invalid_email_is_rejected" {
+  command = plan
+
+  variables {
+    alert_email = "not-an-email"
+  }
+
+  expect_failures = [var.alert_email]
+}
+
+run "dashboard_shows_the_six_required_charts_with_standard_metrics" {
+  command = plan
+
+  override_resource {
+    target          = aws_instance.app
+    override_during = plan
+    values = {
+      id = "i-0123456789abcdef0"
+    }
+  }
+
+  assert {
+    condition     = aws_cloudwatch_dashboard.main.dashboard_name == "sitepulse-production-overview"
+    error_message = "The dashboard must be named sitepulse-production-overview."
+  }
+
+  assert {
+    condition = jsonencode(sort([for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : w.properties.title if w.type == "metric"])) == jsonencode(sort([
+      "EC2 CPU utilization (%)",
+      "EC2 network traffic (bytes per 5 minutes)",
+      "EC2 status checks (0 = passing)",
+      "RDS CPU utilization (%)",
+      "RDS free storage (bytes)",
+      "RDS database connections",
+    ]))
+    error_message = "The dashboard must have exactly the six required metric charts."
+  }
+
+  # Every series is a standard EC2 or RDS metric with the Terraform-managed identifiers.
+  assert {
+    condition = alltrue(flatten([
+      for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : [
+        for m in w.properties.metrics :
+        (m[0] == "AWS/EC2" && m[2] == "InstanceId" && m[3] == "i-0123456789abcdef0") ||
+        (m[0] == "AWS/RDS" && m[2] == "DBInstanceIdentifier" && m[3] == "sitepulse-production-postgres")
+      ] if w.type == "metric"
+    ]))
+    error_message = "Every dashboard series must be an AWS/EC2 or AWS/RDS metric for this instance and database (no custom or agent metrics)."
+  }
+
+  assert {
+    condition = jsonencode(sort(distinct(flatten([
+      for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : [for m in w.properties.metrics : m[1]] if w.type == "metric"
+      ])))) == jsonencode(sort([
+      "CPUUtilization", "NetworkIn", "NetworkOut",
+      "StatusCheckFailed", "StatusCheckFailed_Instance", "StatusCheckFailed_System",
+      "FreeStorageSpace", "DatabaseConnections",
+    ]))
+    error_message = "The dashboard must show CPU, network, status checks, free storage and connections."
+  }
+
+  assert {
+    condition     = alltrue([for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : w.properties.period >= 60 if w.type == "metric"])
+    error_message = "No chart may use a period below 60 seconds (no high-resolution metrics)."
+  }
+
+  assert {
+    condition     = alltrue([for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : w.x + w.width <= 24 && w.width > 0 && w.height > 0])
+    error_message = "Every widget must fit the 24-column dashboard grid."
+  }
+
+  assert {
+    condition = (
+      one([for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : w if w.type == "metric" && w.properties.title == "RDS free storage (bytes)"]).properties.annotations.horizontal[0].value == 2147483648 &&
+      one([for w in jsondecode(aws_cloudwatch_dashboard.main.dashboard_body).widgets : w if w.type == "metric" && w.properties.title == "EC2 CPU utilization (%)"]).properties.annotations.horizontal[0].value == 80
+    )
+    error_message = "The charts must draw the alarm thresholds."
+  }
 }

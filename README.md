@@ -1140,6 +1140,33 @@ Common causes:
 | `Image pull failed` | The SHA was not published to ECR, or the role lacks ECR permissions. |
 | `Database migration failed` | Check the database is reachable from the host and TLS is configured in the URL. |
 
+## CloudWatch logs, alarms and dashboard
+
+Production containers (`server`, `worker`, `client`, `migration`) send their output to CloudWatch Logs
+with the Docker `awslogs` driver, configured in `compose.prod.yml`:
+
+| Log group (default) | Retention |
+|---|---|
+| `/sitepulse/production/server`, `/worker`, `/client`, `/migration` | 14 days |
+
+- Terraform creates the log groups (`infra/terraform/observability.tf`). Docker is not allowed to create
+  them, and the instance role may only create log streams and write events in those four groups.
+- The region comes from `AWS_REGION`, which `scripts/deploy-production.sh` exports. Running
+  `docker compose` by hand against `compose.prod.yml` now needs `AWS_REGION` set.
+- Docker keeps a local copy (10 MB x 3, as before), so `docker logs` and the deployment diagnostics still work.
+- Four alarms (EC2 CPU above 80 %, EC2 status check failed, RDS CPU above 80 %, RDS free storage below 2 GiB)
+  publish to an SNS topic with an email subscription (`alert_email` Terraform variable). **Confirm the
+  subscription email or nothing is delivered.** A dashboard `sitepulse-production-overview` shows EC2 and RDS
+  metrics (`terraform output cloudwatch_dashboard_url`).
+- Cost is well under 1 USD a month at current log volume (4 alarms at 0.10 each; the rest is cents).
+  EC2 memory and disk metrics are not included: they need the CloudWatch Agent.
+
+**Order matters.** `deploy-production.sh` uses the `compose.prod.yml` already installed on the host, which
+only `scripts/bootstrap-ec2.sh` updates. Apply Terraform first (12 resources to add), confirm the email, then
+re-run the bootstrap, then deploy. In `non-blocking` mode a missing group or permission does not stop
+containers, but their logs are not delivered (see `journalctl -u docker`). Full details, thresholds,
+costs and limits: [infra/terraform/README.md](infra/terraform/README.md#cloudwatch-observability).
+Checks: `bash scripts/tests/check-observability.sh` (also run in CI).
 ## Testing the deployment scripts
 
 The scripts are tested with fake `aws`, `docker` and `curl` binaries inside a
