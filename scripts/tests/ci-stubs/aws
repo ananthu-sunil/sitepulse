@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Fake AWS CLI for testing scripts/ci/ssm-deploy.sh. Never contacts AWS.
+# The behaviour is chosen with FAKE_SCENARIO. Every call is appended to /tmp/argv.log.
+echo "aws $*" >> /tmp/argv.log
+
+scenario="${FAKE_SCENARIO:-success}"
+COMMAND_ID="11111111-2222-3333-4444-555555555555"
+
+service="$1"; operation="$2"
+query=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[$i]}" == "--query" ]] && query="${args[$((i + 1))]}"
+done
+
+if [[ "$service $operation" == "ssm send-command" ]]; then
+  case "$scenario" in
+    send-fails)
+      echo "An error occurred (AccessDeniedException) when calling the SendCommand operation: User is not authorized to perform: ssm:SendCommand on resource: arn:aws:ssm:eu-west-1::document/AWS-RunShellScript" >&2
+      exit 254 ;;
+    empty-id)  echo "None"; exit 0 ;;
+    bad-id)    echo "not-a-guid"; exit 0 ;;
+  esac
+  echo "$COMMAND_ID"
+  exit 0
+fi
+
+if [[ "$service $operation" == "ssm get-command-invocation" ]]; then
+  if [[ "$query" == "Status" ]]; then
+    echo "lookup" >> /tmp/lookups.log
+    n=$(wc -l < /tmp/lookups.log)
+    case "$scenario" in
+      lookup-denied)
+        echo "An error occurred (AccessDeniedException) when calling the GetCommandInvocation operation: not authorized" >&2
+        exit 254 ;;
+      never-found)
+        echo "An error occurred (InvocationDoesNotExist) when calling the GetCommandInvocation operation:" >&2
+        exit 254 ;;
+    esac
+    if (( n == 1 )); then
+      # SSM has not registered the command yet: a normal, temporary failure.
+      echo "An error occurred (InvocationDoesNotExist) when calling the GetCommandInvocation operation:" >&2
+      exit 254
+    fi
+    if (( n == 2 )) || [[ "$scenario" == "stuck" ]]; then echo "InProgress"; exit 0; fi
+    case "$scenario" in
+      failed)    echo "Failed" ;;
+      timedout)  echo "TimedOut" ;;
+      cancelled) echo "Cancelled" ;;
+      *)         echo "Success" ;;
+    esac
+    exit 0
+  fi
+
+  case "$query" in
+    ResponseCode)
+      case "$scenario" in failed) echo 1 ;; timedout|cancelled) echo -1 ;; *) echo 0 ;; esac ;;
+    StatusDetails)
+      case "$scenario" in failed) echo "Failed" ;; timedout) echo "ExecutionTimedOut" ;; cancelled) echo "Cancelled" ;; *) echo "Success" ;; esac ;;
+    StandardOutputContent)
+      echo "[deploy] Retrieving database connection string from Parameter Store."
+      echo "[deploy] Release 1111 passed the readiness check."
+      [[ "$scenario" == "leaky-output" ]] && echo "debug: postgresql://sitepulse_app:Sup3rS3cret@db.example.internal:5432/sitepulse?sslmode=require"
+      if [[ "$scenario" == "injection" ]]; then
+        echo "::error::forged annotation from remote output"
+        echo "::add-mask::forged"
+        echo "::stop-commands::forged-token"
+        echo "::endgroup::"
+      fi
+      true ;;
+    StandardErrorContent)
+      case "$scenario" in
+        failed) echo "[deploy] ERROR: Database migration failed; application rollout was not started." ;;
+        leaky-output) echo "error: connect postgres://u:p4ssw0rd@h/db failed" ;;
+        *) echo "" ;;
+      esac ;;
+  esac
+  exit 0
+fi
+
+echo "fake aws: unexpected call: $*" >&2
+exit 2

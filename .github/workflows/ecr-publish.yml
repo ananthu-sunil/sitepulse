@@ -170,3 +170,64 @@ jobs:
           labels: ${{ steps.client-meta.outputs.labels }}
           cache-from: type=gha,scope=client
           cache-to: type=gha,mode=max,scope=client
+
+  # Deploys the exact commit that was just validated and published. It runs only when
+  # validate and publish both succeeded, and only on main: pull requests, other branches
+  # and manual runs from other branches never reach it. It authenticates with its own
+  # OIDC role, which can only send the SitePulse deploy command to the production instance
+  # and read the result. See docs/automated-deployment.md.
+  deploy:
+    name: Deploy to Production
+    needs: publish
+    if: ${{ success() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    # One production deployment at a time, across every run of this workflow. A newer
+    # run waits; it never cancels a deployment that is already running.
+    concurrency:
+      group: sitepulse-production-deploy
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      # Fail early, with names, if the repository is not configured yet. No values are printed.
+      - name: Check deployment configuration
+        env:
+          DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          INSTANCE_ID: ${{ vars.SITEPULSE_INSTANCE_ID }}
+          AWS_REGION_VAR: ${{ vars.AWS_REGION }}
+        run: |
+          missing=""
+          [ -n "$DEPLOY_ROLE_ARN" ]  || missing="$missing AWS_DEPLOY_ROLE_ARN"
+          [ -n "$INSTANCE_ID" ]      || missing="$missing SITEPULSE_INSTANCE_ID"
+          [ -n "$AWS_REGION_VAR" ]   || missing="$missing AWS_REGION"
+          if [ -n "$missing" ]; then
+            echo "::error title=Deployment is not configured::Missing repository variable(s):$missing. See docs/automated-deployment.md."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Configure AWS credentials using OIDC (deployment role)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: sitepulse-deploy-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy release ${{ github.sha }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          INSTANCE_ID: ${{ vars.SITEPULSE_INSTANCE_ID }}
+          SSM_DOCUMENT: ${{ vars.SITEPULSE_DEPLOY_DOCUMENT || 'sitepulse-production-deploy' }}
+          RELEASE_SHA: ${{ github.sha }}
+          ECR_REGISTRY: ${{ steps.aws.outputs.aws-account-id }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+        run: bash scripts/ci/ssm-deploy.sh

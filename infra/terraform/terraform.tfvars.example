@@ -10,6 +10,13 @@ aws_region = "REPLACE-WITH-YOUR-REGION"
 # 203.0.113.0/24 below is a documentation range and is NOT your address.
 allowed_app_cidrs = ["203.0.113.10/32"]
 
+# REQUIRED for the GitHub Actions deployment role. The repository part of the OIDC "sub"
+# claim. Get the exact value with:
+#   gh api repos/<owner>/<repo>/actions/oidc/customization/sub
+# and copy "sub_claim_prefix". The value below is a placeholder.
+github_oidc_subject_prefix = "repo:example-owner@1/example-repo@2"
+# github_deploy_branch     = "main"
+
 # Optional. Defaults are shown.
 # project_name = "sitepulse"
 # environment  = "production"

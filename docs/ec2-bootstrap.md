@@ -266,8 +266,10 @@ complete these steps (they are deliberately **not** automated here):
    `/sitepulse/production/database-url` SSM parameter
    ([Database credentials](../infra/terraform/README.md#database-credentials-required-before-the-first-deployment)).
 2. Publish the images to ECR for the commit you want to run (the ECR publish workflow on `main`).
-3. Run `/opt/sitepulse/scripts/deploy-production.sh <sha> <region> <ecr-registry>`
-   (the next milestone automates this).
+3. Deploy. This is automated: a push to `main` runs
+   `/opt/sitepulse/scripts/deploy-production.sh <sha> <region> <ecr-registry>` on the host
+   through SSM ([Automated production deployment](automated-deployment.md)). You can also
+   run that script yourself from a Session Manager shell.
 
 The boot-time restore unit becomes active only after the first successful
 deployment, because that is when `deploy-production.sh` records the owner and

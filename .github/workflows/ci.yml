@@ -30,6 +30,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Tests scripts/ci/ssm-deploy.sh (how production deployments are submitted, waited for
+      # and reported) and checks that the workflow, Terraform and host scripts still agree.
+      # It runs against a fake AWS CLI in a throwaway container: no AWS credentials and no AWS
+      # API calls. The repository is mounted read-only. Any failing check fails this job.
+      - name: Test production deployment script
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" debian:12-slim bash /repo/scripts/tests/run-ssm-deploy-tests.sh
+
+      - name: Verify the deployment tests left the repository unchanged
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::The deployment tests modified or created files in the repository:"
+            git status --porcelain
+            exit 1
+          fi
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

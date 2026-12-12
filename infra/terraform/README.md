@@ -37,13 +37,15 @@ Nothing here has been applied. Read the cost section before you run
 | `iam.tf` | EC2 role and instance profile with `AmazonSSMManagedInstanceCore`, `AmazonEC2ContainerRegistryReadOnly`, and one inline policy allowing `ssm:GetParameter` on a single parameter. |
 | `ec2.tf` | One Amazon Linux 2023 x86_64 instance, public IP, encrypted gp3 root volume, IMDSv2 required, no key pair. |
 | `rds.tf` | DB subnet group and one PostgreSQL instance: private, Single-AZ, encrypted, automated backups, password generated and managed by RDS in Secrets Manager. |
-| `outputs.tf` | VPC ID, instance ID and public IP, database address/port/endpoint, secret ARN, database name. **Never a password.** |
+| `github-deploy.tf` | The GitHub Actions **deployment** role (OIDC, `main` branch only) and the SSM command document `sitepulse-production-deploy` it may send to the instance. Reuses the account's existing GitHub OIDC provider. See [docs/automated-deployment.md](../../docs/automated-deployment.md). |
+| `outputs.tf` | VPC ID, instance ID and public IP, database address/port/endpoint, secret ARN, database name, deployment role ARN and the GitHub variable values. **Never a password.** |
 | `main.tf` | Account, partition, AZ and AMI lookups, shared name and tags. |
 | `tests/infrastructure.tftest.hcl` | Offline tests that check the properties above (see [Tests](#tests)). |
 
 Not created: ALB, ACM, Route 53, HTTPS, NAT Gateway, VPC endpoints, Elastic IP,
-EKS, the SSM parameter, the ECR repositories (they already exist), or any
-deployment automation.
+EKS, the SSM parameter, the ECR repositories or the role that publishes images to ECR
+(those exist already and are not managed here), or the GitHub OIDC provider (it is looked
+up, never created).
 
 ## Prerequisites
 
@@ -92,6 +94,15 @@ you have no credentials yet.
 `terraform.tfvars`, `tfplan`, `*.tfstate` and `.terraform/` are in `.gitignore`.
 `.terraform.lock.hcl` **is** committed on purpose: it pins the provider version.
 
+### Plan expectations for the deployment role
+
+Adding `github-deploy.tf` to an existing stack should plan **exactly 3 additions and nothing
+else**: `aws_ssm_document.deploy`, `aws_iam_role.github_deploy` and
+`aws_iam_role_policy.github_deploy` (the existing GitHub OIDC provider is only read). A plan
+that also changes the instance, database, network or security groups is not this change:
+investigate before applying. Set `github_oidc_subject_prefix` first. Details in
+[docs/automated-deployment.md](../../docs/automated-deployment.md#terraform).
+
 ### Continuous integration
 
 `.github/workflows/terraform-ci.yml` runs on pull requests to `main` that change
@@ -119,6 +130,8 @@ so no AWS API is called.
 | `db_backup_retention_days` | `7` | Automated backups. `0` disables backups and point-in-time recovery. |
 | `db_deletion_protection` | `true` | Blocks deletion. Set to `false` and apply before `terraform destroy`. |
 | `db_skip_final_snapshot` | `false` | Keeps a final snapshot (`<name>-postgres-final`) when the database is deleted. |
+| `github_oidc_subject_prefix` | **none, required** | The repository part of the GitHub OIDC `sub` claim allowed to assume the deployment role, for example `repo:<owner>@<id>/<repo>@<id>`. Get it with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub` (`sub_claim_prefix`). No wildcards. |
+| `github_deploy_branch` | `main` | The only branch whose workflow runs may assume the deployment role. |
 | `tags` | `{}` | Extra tags on everything. |
 
 Find your public address: `curl https://checkip.amazonaws.com`, then use
