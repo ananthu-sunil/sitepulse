@@ -4,6 +4,31 @@ A push to `main` validates the code, publishes the images to ECR and then deploy
 exact commit to the production instance. Nothing is deployed from pull requests or from
 any other branch.
 
+## Before you merge to `main`
+
+**Merging this change to `main` starts the production deployment workflow.** The merge
+commit is validated, published and then **deployed to the real instance**. Do these steps
+first, in this order:
+
+1. **Apply the Terraform change** (`infra/terraform`). It creates the deployment role and
+   the SSM document. They do not exist in AWS until you do. Run `terraform plan` first and
+   check it matches the [plan expectations](#terraform). Applying is a manual step; no
+   pipeline does it.
+2. **Set the GitHub repository variables** `AWS_DEPLOY_ROLE_ARN` and
+   `SITEPULSE_INSTANCE_ID` (see [GitHub configuration](#github-configuration-repository-variables)).
+3. **Confirm the host is ready for a real deployment.** The merge will run
+   `/opt/sitepulse/scripts/deploy-production.sh` for real: the instance must be bootstrapped,
+   and the `/sitepulse/production/database-url` SSM parameter must exist.
+4. Only then merge.
+
+If you merge first, nothing unsafe happens, but the pipeline fails: with no variables the
+`deploy` job stops at "Check deployment configuration" (it names what is missing); with the
+variables set but Terraform not applied, assuming the role fails. In both cases the images
+are still published and nothing is deployed. Fix the cause and re-run the failed job.
+
+Nothing in this change has been applied to AWS or run end to end yet. See
+[What has and has not been verified](#what-has-and-has-not-been-verified).
+
 ```text
 push to main
    |
@@ -105,8 +130,10 @@ terraform init
 terraform plan
 ```
 
-**Plan expectations for this change** (verified with a read-only plan against the live
-account, nothing applied):
+**Plan expectations for this change.** While preparing this change, a read-only
+`terraform plan` was run against the live account and reported the result below. A plan only
+reads AWS and writes nothing. **`terraform apply` has not been run for this change.** The
+account can change, so run `terraform plan` yourself before applying:
 
 ```text
 Plan: 3 to add, 0 to change, 0 to destroy.
@@ -151,8 +178,9 @@ gh variable set SITEPULSE_INSTANCE_ID --repo <owner>/<repo> --body "<instance id
 The existing `AWS_ROLE_ARN` secret (the image-publishing role) is unchanged.
 
 **Order matters.** Apply Terraform and set the variables **before** merging this change to
-`main`. Otherwise the first deployment fails at the "Check deployment configuration" step,
-which names the missing variables. Images are still published, because that happens first.
+`main` (see [Before you merge](#before-you-merge-to-main)). Otherwise the first deployment
+fails at the "Check deployment configuration" step, which names the missing variables.
+Images are still published, because that happens first.
 
 Recommended, not done by this repository: protect `main` (require a pull request, block
 force-pushes). Whoever can push to `main` can now deploy to production.
@@ -173,8 +201,11 @@ force-pushes). Whoever can push to `main` can now deploy to production.
   yet" window (60 s), stops immediately on permission or ID errors, and gives up after 25
   minutes. The job itself is capped at 35 minutes.
 - **Output:** the standard output and error of the deployment are printed in the job log
-  (any database URL that appears is masked) and the run's **summary** page shows the
-  commit, instance, SSM command ID, status, exit code and duration.
+  and the run's **summary** page shows the commit, instance, SSM command ID, status, exit
+  code and duration. Any database URL that appears in the output is masked. The remote text
+  is untrusted (it includes container logs), so it is wrapped in GitHub's
+  `::stop-commands::<random token>` so that a line such as `::add-mask::` or `::error::` in
+  it cannot be executed as a workflow command.
 - **Failure:** the job fails unless the command's status is `Success`. A timeout does
   **not** cancel the remote deployment, because stopping it halfway through a database
   migration is more dangerous than letting it finish. The error says how to check on it.
@@ -242,8 +273,19 @@ code. The release images for `RELEASE_SHA` must already be in ECR.
 
 ## Testing
 
+The deployment script suite runs in CI on **every pull request** (the "Test production
+deployment script" step in `.github/workflows/ci.yml`). It uses a throwaway Debian container
+with the repository mounted read-only and a fake AWS CLI, so it needs no AWS credentials and
+makes no AWS calls. It checks the submit/poll/report behaviour (success, submission
+failures, invalid command IDs, `Failed`, `TimedOut` and `Cancelled`, polling and lookup
+timeouts, permission errors, secret masking, log-command injection, input validation) and
+that the workflow, the Terraform SSM document and the host scripts still agree with each
+other (branch gate, `needs` chain, deployment role, concurrency, exact-SHA deploy, parameter
+patterns, script path, no static keys). A step afterwards fails the job if the tests changed
+any file in the repository. The Terraform tests run in `terraform-ci.yml`.
+
 ```bash
-# the submit/poll/report script, against a fake AWS CLI (offline)
+# the submit/poll/report script and the wiring checks, against a fake AWS CLI (offline)
 docker run --rm -v "$PWD:/repo:ro" debian:12-slim bash /repo/scripts/tests/run-ssm-deploy-tests.sh
 
 # Terraform (offline, mocked AWS provider): fmt, validate and tests
@@ -251,11 +293,34 @@ cd infra/terraform && terraform fmt -check -recursive && terraform init -backend
   && terraform validate && terraform test
 ```
 
-## Limitations
+## What has and has not been verified
 
-- **Nothing here has run against real AWS or GitHub.** The OIDC exchange, the SSM document
-  and the workflow have been validated offline (Terraform tests, a read-only plan, a fake
-  AWS CLI, `actionlint`). The first real deployment is the first real test.
+**Done (offline or read-only):**
+
+- Terraform formatting, validation and tests (15, with a mocked AWS provider; no AWS access).
+- One **read-only `terraform plan`** against the live AWS account. It changed nothing and
+  reported 3 to add, 0 to change, 0 to destroy.
+- The submit/poll/report script and the cross-file wiring checks, against a **fake** AWS CLI.
+- `actionlint` on all workflows, and the existing application tests, type checks and builds.
+
+**Not done. Do not assume any of these works until it has run:**
+
+- **`terraform apply` has not been run for this change.** The deployment role and the SSM
+  document do not exist in AWS yet.
+- **The new GitHub OIDC authentication has not been tested end to end.** Nothing has assumed
+  the deployment role, so the trust policy (including the exact subject format) has only
+  been checked against GitHub's published subject settings and the existing publishing
+  role, not by a real token exchange.
+- **The custom SSM document has not been run against the real EC2 instance.** Its
+  parameter validation and the `exec bash ...` step are untested in real SSM.
+- **The automated `deploy` job has never run**, so no real production deployment has been
+  completed by this workflow. (`deploy-production.sh` itself was used manually before this
+  change; this change does not alter it and does not re-verify it.)
+
+The first real run after the steps in [Before you merge](#before-you-merge-to-main) is
+therefore the first real test. Watch it, and read its job summary.
+
+## Limitations
 - **`main` is not protected** in this repository today. Pushing to `main` deploys to
   production. Add branch protection and, if you want a human approval gate, a GitHub
   Environment (that changes the OIDC subject, so the trust policy must change with it).

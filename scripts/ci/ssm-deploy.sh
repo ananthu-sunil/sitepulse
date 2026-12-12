@@ -198,14 +198,22 @@ details="$(get_field StatusDetails)"
 stdout_text="$(get_field StandardOutputContent)"
 stderr_text="$(get_field StandardErrorContent)"
 
-echo "::group::Deployment output (standard output)"
-printf '%s\n' "$stdout_text" | mask
-echo "::endgroup::"
+# Remote output is untrusted text (it includes container logs, which can contain content
+# from monitored websites). GitHub treats any log line that starts with "::" as a workflow
+# command, so output is wrapped in ::stop-commands:: with an unguessable one-time token.
+# Nothing inside the wrapper, including a forged "::error::" or "::add-mask::", is executed.
+print_remote_output() {
+  local title="$1" text="$2" token
+  token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  echo "::group::${title}"
+  echo "::stop-commands::${token}"
+  printf '%s\n' "$text" | mask
+  echo "::${token}::"
+  echo "::endgroup::"
+}
 
-# Standard error is shown expanded: on a failure it is the part you need.
-echo "::group::Deployment errors (standard error)"
-printf '%s\n' "$stderr_text" | mask
-echo "::endgroup::"
+print_remote_output "Deployment output (standard output)" "$stdout_text"
+print_remote_output "Deployment errors (standard error)" "$stderr_text"
 
 log "SSM status: ${status} (${details}), exit code: ${exit_code}"
 

@@ -276,6 +276,24 @@ run "deploy_role_trusts_only_the_main_branch_of_this_repository" {
     condition     = aws_iam_role.github_deploy.name == "sitepulse-production-github-deploy" && aws_iam_role.github_deploy.max_session_duration == 3600
     error_message = "Unexpected role name or session length."
   }
+
+  # No wildcard anywhere in the trust conditions, and only exact-match operators.
+  assert {
+    condition     = alltrue([for c in data.aws_iam_policy_document.github_deploy_trust.statement[0].condition : c.test == "StringEquals"])
+    error_message = "Every trust condition must use StringEquals (never StringLike or ForAnyValue)."
+  }
+
+  assert {
+    condition     = !anytrue([for c in data.aws_iam_policy_document.github_deploy_trust.statement[0].condition : anytrue([for v in c.values : strcontains(v, "*") || strcontains(v, "?")])])
+    error_message = "No trust condition value may contain a wildcard."
+  }
+
+  # The existing, account-wide GitHub provider is the only identity provider that is
+  # looked up. (That nothing creates a provider is checked in scripts/tests/run-ssm-deploy-tests.sh.)
+  assert {
+    condition     = data.aws_iam_openid_connect_provider.github.url == "https://token.actions.githubusercontent.com"
+    error_message = "The deployment role must reuse the GitHub OIDC provider."
+  }
 }
 
 run "deploy_role_can_only_send_one_document_to_one_instance_and_read_results" {
@@ -336,6 +354,36 @@ run "deploy_role_can_only_send_one_document_to_one_instance_and_read_results" {
     condition     = length([for s in data.aws_iam_policy_document.github_deploy.statement : s if contains(s.actions, "*") || anytrue([for a in s.actions : endswith(a, ":*")])]) == 0
     error_message = "No statement may use a wildcard action."
   }
+
+  # The union of all granted actions is exactly these two, no more.
+  assert {
+    condition     = jsonencode(sort(distinct(flatten([for s in data.aws_iam_policy_document.github_deploy.statement : tolist(s.actions)])))) == jsonencode(["ssm:GetCommandInvocation", "ssm:SendCommand"])
+    error_message = "Only ssm:SendCommand and ssm:GetCommandInvocation may be granted."
+  }
+
+  # Each SendCommand statement names exactly one resource: one document, one instance.
+  assert {
+    condition = (
+      length([for s in data.aws_iam_policy_document.github_deploy.statement : s if contains(s.actions, "ssm:SendCommand")]) == 2 &&
+      alltrue([for s in data.aws_iam_policy_document.github_deploy.statement : length(s.resources) == 1 if contains(s.actions, "ssm:SendCommand")])
+    )
+    error_message = "SendCommand must be granted in exactly two statements, each for a single resource."
+  }
+
+  # The only "*" resource is the read-only GetCommandInvocation (AWS offers nothing narrower).
+  assert {
+    condition = (
+      length([for s in data.aws_iam_policy_document.github_deploy.statement : s if contains(s.resources, "*")]) == 1 &&
+      one([for s in data.aws_iam_policy_document.github_deploy.statement : s if contains(s.resources, "*")]).actions == toset(["ssm:GetCommandInvocation"])
+    )
+    error_message = "Only ssm:GetCommandInvocation may use a wildcard resource."
+  }
+
+  # The shell-anything document is never reachable.
+  assert {
+    condition     = !anytrue([for s in data.aws_iam_policy_document.github_deploy.statement : anytrue([for r in s.resources : strcontains(lower(r), "runshellscript") || strcontains(lower(r), "document/aws-") || strcontains(lower(r), "document/*")])])
+    error_message = "The role must not be allowed to use AWS-RunShellScript or any AWS-owned or wildcard document."
+  }
 }
 
 run "deploy_document_runs_only_the_deploy_script_with_validated_parameters" {
@@ -374,6 +422,29 @@ run "deploy_document_runs_only_the_deploy_script_with_validated_parameters" {
   assert {
     condition     = jsondecode(aws_ssm_document.deploy.content).mainSteps[0].inputs.timeoutSeconds == "1200"
     error_message = "The deployment must have a hard timeout."
+  }
+
+  # Exactly three parameters, and every one of them is pattern-validated.
+  assert {
+    condition     = jsonencode(sort(keys(jsondecode(aws_ssm_document.deploy.content).parameters))) == jsonencode(["EcrRegistry", "Region", "ReleaseSha"])
+    error_message = "The document must take exactly ReleaseSha, Region and EcrRegistry."
+  }
+
+  assert {
+    condition     = alltrue([for name, p in jsondecode(aws_ssm_document.deploy.content).parameters : can(p.allowedPattern) && length(p.allowedPattern) > 5])
+    error_message = "Every document parameter must have an allowedPattern."
+  }
+
+  # Exactly three lines run on the host (set, echo, exec the script), and the document is
+  # not an AWS-owned name.
+  assert {
+    condition     = length(jsondecode(aws_ssm_document.deploy.content).mainSteps[0].inputs.runCommand) == 3
+    error_message = "The document must run exactly three shell lines."
+  }
+
+  assert {
+    condition     = !startswith(lower(aws_ssm_document.deploy.name), "aws") && !startswith(lower(aws_ssm_document.deploy.name), "amazon")
+    error_message = "The document name must not look like an AWS-owned document."
   }
 }
 

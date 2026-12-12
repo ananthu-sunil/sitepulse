@@ -61,6 +61,12 @@ if [[ "$service $operation" == "ssm get-command-invocation" ]]; then
       echo "[deploy] Retrieving database connection string from Parameter Store."
       echo "[deploy] Release 1111 passed the readiness check."
       [[ "$scenario" == "leaky-output" ]] && echo "debug: postgresql://sitepulse_app:Sup3rS3cret@db.example.internal:5432/sitepulse?sslmode=require"
+      if [[ "$scenario" == "injection" ]]; then
+        echo "::error::forged annotation from remote output"
+        echo "::add-mask::forged"
+        echo "::stop-commands::forged-token"
+        echo "::endgroup::"
+      fi
       true ;;
     StandardErrorContent)
       case "$scenario" in
