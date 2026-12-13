@@ -10,6 +10,7 @@ PostgreSQL) on a **local** Kubernetes cluster created with [Kind](https://kind.s
 
 > The same deployment is also packaged as a Helm chart: [`infra/helm/sitepulse`](../../helm/sitepulse/README.md).
 > Use either these manifests **or** the chart in the `sitepulse` namespace, not both.
+> For GitOps with Argo CD (the chart, deployed from Git), see [`infra/argocd`](../../argocd/README.md).
 
 ## Architecture
 
