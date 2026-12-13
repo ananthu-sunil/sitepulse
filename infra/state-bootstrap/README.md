@@ -1,9 +1,10 @@
 # SitePulse Terraform state bootstrap
 
-This configuration creates **one S3 bucket and its security configuration**. The bucket is
+This is a **separate Terraform root**, independent of `infra/terraform`. It creates **one S3 bucket and its security configuration**. The bucket is
 where the state of the main SitePulse configuration (`infra/terraform`) will be stored in a
 later step. Nothing here touches SitePulse production resources (EC2, RDS, VPC, IAM, ...),
-and `infra/terraform` is not changed or connected to this bucket yet.
+and `infra/terraform` stores its state in this bucket (see its `backend.hcl.example`), but the two roots share no code, variables or state.
+The step-by-step procedure for moving the production state is [`../terraform/STATE-MIGRATION.md`](../terraform/STATE-MIGRATION.md).
 
 ## What it creates
 
@@ -23,9 +24,13 @@ and `ManagedBy=terraform`.
 ## Why it uses local state
 
 The bucket cannot store the state that creates it: there is no bucket yet when the first
-`apply` runs. So this configuration uses Terraform's default **local** backend (there is no
+`apply` runs. So this configuration uses Terraform's default **local** backend, **on purpose** (there is no
 `backend` block) and keeps its state in `terraform.tfstate` in this directory. The file is
 git-ignored.
+
+**This root must never be migrated to the production S3 backend**, and must never be given a `backend "s3"` block, not even
+the bucket it creates. If its state lived in its own bucket, losing or deleting the bucket would also lose the record needed
+to manage it. Do not run `terraform init -migrate-state` in this directory.
 
 ## Configure
 
@@ -55,8 +60,19 @@ terraform plan -out tfplan
 terraform apply tfplan
 ```
 
-Offline checks need no credentials: `terraform init -backend=false`, then `fmt`, `validate`,
-`test` and the static guard `bash tests/check-static.sh`. CI does not run this configuration.
+Offline checks need no credentials and no AWS access (the production S3 backend is never involved):
+
+```bash
+terraform fmt -check -recursive
+terraform init -backend=false -input=false
+terraform validate
+terraform test
+bash tests/check-static.sh
+```
+
+CI runs the same commands on every pull request that changes this directory (`.github/workflows/terraform-ci.yml`,
+Terraform 1.17.3). The minimum Terraform version, `>= 1.10.0`, is the same as for `infra/terraform`. Provisioning the bucket
+(`init`, `plan`, `apply` above) is always manual.
 
 ## Tests
 

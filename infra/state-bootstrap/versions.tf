@@ -1,6 +1,7 @@
-# Same constraints as ../terraform so one Terraform and provider version works for both.
+# Same minimum Terraform version (>= 1.10.0) and provider constraint as ../terraform, so one
+# Terraform and provider version works for both roots. Keep the two versions.tf files in step.
 terraform {
-  required_version = ">= 1.9.0"
+  required_version = ">= 1.10.0"
 
   required_providers {
     aws = {

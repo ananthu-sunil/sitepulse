@@ -1,8 +1,9 @@
 name: Terraform CI
 
-# Offline validation of the Terraform configuration. This workflow has no AWS
-# credentials and no OIDC role, and it never runs plan or apply: the tests use a
-# mocked AWS provider, so no AWS API is called and nothing is created.
+# Offline validation of both Terraform roots (infra/terraform and infra/state-bootstrap).
+# This workflow has no AWS credentials and no OIDC role, and it never runs plan or apply:
+# the tests use a mocked AWS provider, so no AWS API is called and nothing is created.
+# Every init uses -backend=false, so the production S3 backend is never initialized here.
 
 on:
   pull_request:
@@ -10,6 +11,7 @@ on:
       - main
     paths:
       - "infra/terraform/**"
+      - "infra/state-bootstrap/**"
       - ".github/workflows/terraform-ci.yml"
 
 permissions:
@@ -21,12 +23,19 @@ concurrency:
 
 jobs:
   terraform:
-    name: Format, Validate and Test
+    name: Format, Validate and Test (${{ matrix.root }})
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        root:
+          - infra/terraform
+          - infra/state-bootstrap
 
     defaults:
       run:
-        working-directory: infra/terraform
+        working-directory: ${{ matrix.root }}
 
     steps:
       - name: Checkout repository
@@ -51,3 +60,8 @@ jobs:
 
       - name: Run offline tests
         run: terraform test
+
+      # Static guards for the state bucket (prevent_destroy, exact resource list, tags).
+      - name: Static security checks (state-bootstrap only)
+        if: matrix.root == 'infra/state-bootstrap'
+        run: bash tests/check-static.sh
