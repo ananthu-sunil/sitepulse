@@ -1,0 +1,223 @@
+# Default values for the SitePulse chart.
+# values-kind.yaml overrides what a local Kind cluster needs (local image tags, node port).
+#
+# One release per namespace: resource names are fixed (postgres, server, worker, client, ...)
+# because docker/client/nginx.conf proxies to the hostname "server" and the database URL in the
+# Secret points at the hostname "postgres".
+
+# ---------------------------------------------------------------------------------------------
+# Database credentials. The chart NEVER creates or contains them.
+# Create the Secret before installing (see README.md, "Create the database Secret").
+# ---------------------------------------------------------------------------------------------
+database:
+  # Existing Secret in the release namespace.
+  existingSecret: sitepulse-database
+  # Key holding the PostgreSQL password (used only by the postgres container).
+  passwordKey: password
+  # Key holding postgresql://<user>:<password>@<postgres service>:<port>/<name>. Mounted as a
+  # file and read through DATABASE_URL_FILE by the migration, server and worker.
+  urlKey: database_url
+  # Database and user created by PostgreSQL on first start. Must match the URL in the Secret.
+  name: sitepulse
+  user: sitepulse
+
+# Where the database URL file is mounted in the migration, server and worker containers.
+databaseUrlFile:
+  mountPath: /run/secrets
+  fileName: database_url
+
+# Non-secret application settings, rendered into the ConfigMap "sitepulse-config".
+config:
+  nodeEnv: production
+  databasePoolMax: "10"
+  databaseIdleTimeoutMs: "10000"
+  databaseConnectionTimeoutMs: "5000"
+  scanIntervalMs: "5000"
+
+# Pod and container security settings for the Node.js containers (migration, server, worker).
+# uid 100 / gid 101 is the "sitepulse" user created in docker/server and docker/worker.
+nodeSecurityContext:
+  pod:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  container:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+
+# ---------------------------------------------------------------------------------------------
+# PostgreSQL
+# ---------------------------------------------------------------------------------------------
+postgres:
+  image:
+    repository: postgres
+    tag: "17"
+    pullPolicy: IfNotPresent
+  service:
+    name: postgres
+    port: 5432
+  persistence:
+    claimName: postgres-data
+    size: 1Gi
+    # Empty: use the cluster's default StorageClass ("standard" on Kind).
+    storageClassName: ""
+    # Keep the PVC (and the data) on "helm uninstall". Delete it by hand to reset the database.
+    keepOnUninstall: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  readinessProbe:
+    exec:
+      command: ["sh", "-c", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 6
+  livenessProbe:
+    exec:
+      command: ["sh", "-c", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+# ---------------------------------------------------------------------------------------------
+# Database migration Job. Uses the SERVER image (server.image), so the migrations that run are
+# always the ones shipped with the server that is being deployed.
+# A new Job (sitepulse-migrate-<revision>) is created on every install, upgrade and rollback;
+# running the migrations again is safe because applied migrations are skipped.
+# ---------------------------------------------------------------------------------------------
+migration:
+  backoffLimit: 4
+  # How often the init container checks whether PostgreSQL accepts connections.
+  waitForPostgresIntervalSeconds: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  waitForPostgresResources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+# Init container added to the server and worker: waits until every migration file bundled in
+# their own image is recorded in schema_migrations. This is what makes them start only after
+# the migration Job has finished, without depending on resource creation order.
+waitForMigrations:
+  # Location of the migration files inside the server and worker images.
+  migrationsPath: /app/backend/dist/db/migrations
+  pollIntervalSeconds: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+# ---------------------------------------------------------------------------------------------
+# API server
+# ---------------------------------------------------------------------------------------------
+server:
+  image:
+    repository: sitepulse-server
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  # The client's Nginx config proxies /api/ to http://server:3000/. Do not rename unless you
+  # also change docker/client/nginx.conf.
+  service:
+    name: server
+    port: 3000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  # /ready queries the database; /health only checks that the process responds.
+  readinessProbe:
+    httpGet:
+      path: /ready
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 15
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# ---------------------------------------------------------------------------------------------
+# Scan worker (no HTTP port, so no HTTP probes; Kubernetes restarts it if the process exits)
+# ---------------------------------------------------------------------------------------------
+worker:
+  image:
+    repository: sitepulse-worker
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# ---------------------------------------------------------------------------------------------
+# Client (Nginx with the built frontend)
+# ---------------------------------------------------------------------------------------------
+client:
+  image:
+    repository: sitepulse-client
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  # Wait for the server's /ready endpoint before Nginx starts.
+  waitForServer: true
+  service:
+    name: client
+    type: NodePort
+    port: 80
+    # null: Kubernetes picks a free node port. values-kind.yaml sets 30080 (kind-config.yaml).
+    nodePort: null
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+  readinessProbe:
+    httpGet:
+      path: /
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 3
+  livenessProbe:
+    httpGet:
+      path: /
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3

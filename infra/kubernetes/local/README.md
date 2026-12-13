@@ -8,6 +8,9 @@ PostgreSQL) on a **local** Kubernetes cluster created with [Kind](https://kind.s
 - It uses the same Dockerfiles as production, built locally and tagged `:kind`.
 - The application is reachable only from your own machine, at <http://localhost:8080>.
 
+> The same deployment is also packaged as a Helm chart: [`infra/helm/sitepulse`](../../helm/sitepulse/README.md).
+> Use either these manifests **or** the chart in the `sitepulse` namespace, not both.
+
 ## Architecture
 
 ```text

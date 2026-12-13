@@ -1,0 +1,84 @@
+{{- $m := .Values.migration -}}
+# Applies the database migrations with the existing CLI (backend/dist/db/migrate-cli.js).
+#
+# Ordering (see README.md, "How migration ordering works"):
+#   1. The init container waits until PostgreSQL accepts connections (pg_isready).
+#   2. The migrate container applies pending migrations.
+#   3. The server and worker have their own init container that waits until every migration in
+#      their image is recorded in schema_migrations, so they start only after this Job.
+#
+# This is an ordinary release resource, not a Helm hook. Its name contains the release revision
+# because a Job cannot be changed after creation: every install, upgrade and rollback creates a
+# new Job, and Helm deletes the previous one. Re-running migrations is safe (applied ones are skipped).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "sitepulse-migrate-%d" (int .Release.Revision) }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "migration") | nindent 4 }}
+spec:
+  backoffLimit: {{ $m.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "sitepulse.componentLabels" (dict "root" . "component" "migration") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.nodeSecurityContext.pod | nindent 8 }}
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ include "sitepulse.image" .Values.postgres.image }}
+          imagePullPolicy: {{ .Values.postgres.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do
+                echo "waiting for postgres..."
+                sleep {{ $m.waitForPostgresIntervalSeconds }}
+              done
+          env:
+            - name: POSTGRES_HOST
+              value: {{ .Values.postgres.service.name | quote }}
+            - name: POSTGRES_PORT
+              value: {{ .Values.postgres.service.port | quote }}
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_USER
+          securityContext:
+            {{- toYaml .Values.nodeSecurityContext.container | nindent 12 }}
+          resources:
+            {{- toYaml $m.waitForPostgresResources | nindent 12 }}
+      containers:
+        - name: migrate
+          image: {{ include "sitepulse.image" .Values.server.image }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          command: ["node", "backend/dist/db/migrate-cli.js"]
+          env:
+            - name: NODE_ENV
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: NODE_ENV
+            - name: DATABASE_URL_FILE
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: DATABASE_URL_FILE
+          volumeMounts:
+            {{- include "sitepulse.databaseUrlMount" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.nodeSecurityContext.container | nindent 12 }}
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+      volumes:
+        {{- include "sitepulse.databaseUrlVolume" . | nindent 8 }}

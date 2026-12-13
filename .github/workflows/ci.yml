@@ -79,3 +79,49 @@ jobs:
 
       - name: Check CloudWatch logging configuration
         run: bash scripts/tests/check-observability.sh
+
+  # Offline checks of the Helm chart in infra/helm/sitepulse. No Kubernetes cluster, no AWS
+  # credentials, no registry access: helm lint and helm template only render the chart locally.
+  helm:
+    name: Helm chart (lint and template)
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    env:
+      HELM_VERSION: v4.3.3
+      CHART: infra/helm/sitepulse
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Official release archive, verified against the published SHA-256 checksum.
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          archive="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/${archive}"
+          curl -fsSLO "https://get.helm.sh/${archive}.sha256sum"
+          sha256sum -c "${archive}.sha256sum"
+          tar -xzf "$archive"
+          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+          helm version
+
+      - name: Lint (default values)
+        run: helm lint "$CHART" --strict
+
+      - name: Lint (Kind values)
+        run: helm lint "$CHART" --strict -f "$CHART/values-kind.yaml"
+
+      - name: Render (default values)
+        run: |
+          helm template sitepulse "$CHART" --namespace sitepulse > "$RUNNER_TEMP/render-default.yaml"
+          grep '^kind:' "$RUNNER_TEMP/render-default.yaml" | sort | uniq -c
+
+      - name: Render (Kind values)
+        run: |
+          helm template sitepulse "$CHART" --namespace sitepulse -f "$CHART/values-kind.yaml" > "$RUNNER_TEMP/render-kind.yaml"
+          grep '^kind:' "$RUNNER_TEMP/render-kind.yaml" | sort | uniq -c

@@ -1,0 +1,17 @@
+SitePulse {{ .Chart.AppVersion }} (chart {{ .Chart.Version }}) – release "{{ .Release.Name }}", namespace "{{ .Release.Namespace }}", revision {{ .Release.Revision }}.
+
+Migration Job for this revision: sitepulse-migrate-{{ .Release.Revision }}
+  kubectl logs job/sitepulse-migrate-{{ .Release.Revision }} -n {{ .Release.Namespace }} -c migrate
+
+Status:
+  kubectl get deployments,pods,jobs -n {{ .Release.Namespace }}
+{{- if and (eq .Values.client.service.type "NodePort") .Values.client.service.nodePort }}
+
+On the local Kind cluster (infra/kubernetes/local/kind-config.yaml) open:
+  http://localhost:8080
+{{- end }}
+
+The database Secret "{{ .Values.database.existingSecret }}" is not managed by this chart.
+{{- if .Values.postgres.persistence.keepOnUninstall }}
+The PVC "{{ .Values.postgres.persistence.claimName }}" is kept on "helm uninstall".
+{{- end }}
