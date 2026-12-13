@@ -1,11 +1,17 @@
 # SitePulse Terraform state bootstrap
 
-This is a **separate Terraform root**, independent of `infra/terraform`. It creates **one S3 bucket and its security configuration**. The bucket is
-where the state of the main SitePulse configuration (`infra/terraform`) will be stored in a
-later step. Nothing here touches SitePulse production resources (EC2, RDS, VPC, IAM, ...),
-and `infra/terraform` stores its state in this bucket (see its `backend.hcl.example`), but the two roots share no code, variables or state.
-The step-by-step procedure for moving the production state is [`../terraform/STATE-MIGRATION.md`](../terraform/STATE-MIGRATION.md).
+This is a **separate Terraform root**, independent of `infra/terraform`. It creates **one S3 bucket
+and its security configuration**, and nothing else. It does not touch SitePulse production
+resources (EC2, RDS, VPC, IAM, ...).
 
+- The production root, `infra/terraform`, is already **configured** to use this bucket as its S3
+  backend (see its `backend.hcl.example`).
+- The bucket has **not been provisioned yet** by this repository, and the existing production state
+  has **not been migrated**. The production state will be stored in the bucket only after the
+  separate, manual migration in
+  [`../terraform/STATE-MIGRATION.md`](../terraform/STATE-MIGRATION.md) has been completed.
+- This bootstrap root keeps using **local state permanently**; it is never moved to S3.
+- The two roots share no code, variables or state.
 ## What it creates
 
 | Resource | Purpose |

@@ -86,6 +86,20 @@ up, never created).
 
 ## Quick start
 
+> **Warning: read this before running the Quick Start `terraform init`.**
+> The command `terraform init -backend-config=backend.hcl` below is only for a working directory
+> whose state is **already in S3**. It requires that:
+>
+> - the S3 state bucket already exists (created from `infra/state-bootstrap`);
+> - the production state migration has already been completed, as described in
+>   [STATE-MIGRATION.md](STATE-MIGRATION.md);
+> - `backend.hcl` exists locally and contains the correct bucket name.
+>
+> **Do not run it in the existing production working directory before following
+> [STATE-MIGRATION.md](STATE-MIGRATION.md)**: the first initialization of that directory is the
+> state migration, and it needs the backup and checks described there. Until the migration is done,
+> offline work (`fmt`, `validate`, `test`) must keep using `terraform init -backend=false`. The
+> `plan` and `apply` steps below also wait for the migration.
 ```bash
 cd infra/terraform
 
