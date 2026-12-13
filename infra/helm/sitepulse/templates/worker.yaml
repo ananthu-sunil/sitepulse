@@ -7,6 +7,9 @@ metadata:
   name: worker
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
+  annotations:
+    # Argo CD: after the migration hook (wave 1) has completed.
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   replicas: {{ $w.replicas }}
   selector:

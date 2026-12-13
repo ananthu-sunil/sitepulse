@@ -1,0 +1,39 @@
+# Argo CD project for SitePulse on the local Kind cluster.
+#
+# A project limits what its Applications may do. This one allows exactly:
+#   - one source: this GitHub repository (public, so no repository credentials are needed);
+#   - one destination: the namespace "sitepulse" on the cluster Argo CD runs in;
+#   - only the namespaced kinds the Helm chart renders. No cluster-scoped resources at all, so
+#     the namespace itself is created by hand (README.md, "Secret prerequisites").
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: sitepulse
+  namespace: argocd
+spec:
+  description: SitePulse on the local Kind cluster (GitOps learning environment).
+
+  sourceRepos:
+    - https://github.com/ananthu-sunil/sitepulse.git
+
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: sitepulse
+
+  # Empty list: Applications in this project may not create or change cluster-scoped resources
+  # (Namespaces, ClusterRoles, CRDs, ...).
+  clusterResourceWhitelist: []
+
+  # Everything infra/helm/sitepulse renders, and nothing else. Secrets are deliberately absent:
+  # the database Secret is created by hand and is never managed through Git.
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: PersistentVolumeClaim
+    - group: apps
+      kind: Deployment
+    - group: batch
+      kind: Job

@@ -7,10 +7,18 @@ metadata:
   name: {{ $p.persistence.claimName }}
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
-  {{- if $p.persistence.keepOnUninstall }}
   annotations:
+    # Argo CD: same wave as the PostgreSQL Deployment. Kind's StorageClass binds the volume only
+    # when a Pod uses it, and Argo CD treats a PVC as healthy only when it is Bound, so an earlier
+    # wave would wait forever.
+    argocd.argoproj.io/sync-wave: "0"
+    # Argo CD: never delete the database volume, neither when it disappears from Git (prune)
+    # nor when the Application is deleted with cascade.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if $p.persistence.keepOnUninstall }}
+    # Plain Helm: keep the volume on helm uninstall.
     helm.sh/resource-policy: keep
-  {{- end }}
+    {{- end }}
 spec:
   accessModes: ["ReadWriteOnce"]
   {{- with $p.persistence.storageClassName }}
@@ -26,6 +34,8 @@ metadata:
   name: {{ $p.service.name }}
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   type: ClusterIP
   selector:
@@ -41,6 +51,8 @@ metadata:
   name: postgres
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   replicas: 1
   # A ReadWriteOnce volume can only be used by one Pod: stop the old Pod before starting the new one.

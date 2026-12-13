@@ -125,3 +125,89 @@ jobs:
         run: |
           helm template sitepulse "$CHART" --namespace sitepulse -f "$CHART/values-kind.yaml" > "$RUNNER_TEMP/render-kind.yaml"
           grep '^kind:' "$RUNNER_TEMP/render-kind.yaml" | sort | uniq -c
+
+  # Offline validation of the Argo CD GitOps configuration (infra/argocd) and of the Helm chart
+  # as Argo CD renders it (helm template with values-kind.yaml). No Kubernetes cluster, no Argo
+  # CD installation, no AWS credentials: everything is rendered and validated on the runner.
+  argocd:
+    name: Argo CD manifests (schema and policy)
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    env:
+      HELM_VERSION: v4.3.3
+      KUBECONFORM_VERSION: v0.8.0
+      # Keep in step with the version installed in infra/argocd/README.md.
+      ARGOCD_VERSION: v3.6.6
+      # Kubernetes version of the Kind node image (infra/kubernetes/local/kind-config.yaml).
+      KUBERNETES_VERSION: 1.36.4
+      # yannh/kubernetes-json-schema, pinned to a commit so the schemas cannot change underneath.
+      K8S_SCHEMA_COMMIT: 8f3a9bddccbbf525cf0ec3580f752659011e1fa8
+      PYYAML_VERSION: 6.0.4
+      CHART: infra/helm/sitepulse
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Official release archives, verified against the published SHA-256 checksums.
+      - name: Install Helm and kubeconform
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          helm_archive="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/${helm_archive}"
+          curl -fsSLO "https://get.helm.sh/${helm_archive}.sha256sum"
+          sha256sum -c "${helm_archive}.sha256sum"
+          tar -xzf "$helm_archive"
+          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+
+          kc_base="https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}"
+          curl -fsSLO "${kc_base}/kubeconform-linux-amd64.tar.gz"
+          curl -fsSLo kubeconform-CHECKSUMS "${kc_base}/CHECKSUMS"
+          grep ' kubeconform-linux-amd64.tar.gz$' kubeconform-CHECKSUMS | sha256sum -c -
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
+
+          helm version
+          kubeconform -v
+
+      - name: Install PyYAML
+        run: python3 -m pip install --user --disable-pip-version-check "pyyaml==${PYYAML_VERSION}"
+
+      - name: Render the chart (as Argo CD does, and with default values)
+        run: |
+          helm template sitepulse "$CHART" --namespace sitepulse -f "$CHART/values-kind.yaml" > "$RUNNER_TEMP/render-kind.yaml"
+          helm template sitepulse "$CHART" --namespace sitepulse > "$RUNNER_TEMP/render-default.yaml"
+
+      - name: Validate rendered manifests against the Kubernetes schemas
+        run: |
+          kubeconform -strict -summary \
+            -kubernetes-version "$KUBERNETES_VERSION" \
+            -schema-location "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${K8S_SCHEMA_COMMIT}/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \
+            "$RUNNER_TEMP/render-kind.yaml" "$RUNNER_TEMP/render-default.yaml"
+
+      # JSON schemas generated from the CRDs of the pinned Argo CD release, with kubeconform's
+      # own conversion script (same release as the binary).
+      - name: Generate Argo CD CRD schemas
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/argocd-schemas"
+          cd "$RUNNER_TEMP/argocd-schemas"
+          curl -fsSLO "https://raw.githubusercontent.com/yannh/kubeconform/${KUBECONFORM_VERSION}/scripts/openapi2jsonschema.py"
+          for crd in application appproject; do
+            curl -fsSLO "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/crds/${crd}-crd.yaml"
+          done
+          DENY_ROOT_ADDITIONAL_PROPERTIES=1 python3 openapi2jsonschema.py application-crd.yaml appproject-crd.yaml
+          ls -1 ./*.json
+
+      - name: Validate infra/argocd against the Argo CD schemas
+        run: |
+          kubeconform -strict -summary \
+            -schema-location "$RUNNER_TEMP/argocd-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+            infra/argocd/
+
+      - name: Argo CD policy checks (sync waves, migration hook, PVC protection, project limits)
+        run: python3 scripts/tests/check-argocd.py "$RUNNER_TEMP/render-kind.yaml"
