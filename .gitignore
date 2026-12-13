@@ -37,4 +37,5 @@ override.tf.json
 *_override.tf.json
 *.tfvars
 *.tfvars.json
+/infra/terraform/backend.hcl
 !*.tfvars.example
