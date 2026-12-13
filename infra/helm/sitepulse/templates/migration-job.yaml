@@ -36,7 +36,10 @@ spec:
       labels:
         {{- include "sitepulse.componentLabels" (dict "root" . "component" "migration") | nindent 8 }}
     spec:
-      restartPolicy: OnFailure
+      # Never (not OnFailure): every failed attempt keeps its own Pod, so `kubectl logs` still
+      # shows why a migration failed. With OnFailure, Kubernetes terminates the Pod once the
+      # backoff limit is reached and the logs are gone.
+      restartPolicy: Never
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.nodeSecurityContext.pod | nindent 8 }}
