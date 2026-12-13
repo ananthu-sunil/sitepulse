@@ -1,0 +1,74 @@
+{{- $c := .Values.client -}}
+# Nginx serving the built frontend. docker/client/nginx.conf (unchanged) proxies /api/ to
+# http://server:3000/, which is the server Service above.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $c.service.name }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "client") | nindent 4 }}
+spec:
+  type: {{ $c.service.type }}
+  selector:
+    {{- include "sitepulse.selectorLabels" (dict "root" . "component" "client") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $c.service.port }}
+      targetPort: http
+      {{- if and (eq $c.service.type "NodePort") $c.service.nodePort }}
+      nodePort: {{ $c.service.nodePort }}
+      {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "client") | nindent 4 }}
+spec:
+  replicas: {{ $c.replicas }}
+  selector:
+    matchLabels:
+      {{- include "sitepulse.selectorLabels" (dict "root" . "component" "client") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sitepulse.componentLabels" (dict "root" . "component" "client") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if $c.waitForServer }}
+      # Start Nginx only once the server answers /ready (keeps the original start order:
+      # server before client). Uses the BusyBox wget in the nginx:alpine based image.
+      initContainers:
+        - name: wait-for-server
+          image: {{ include "sitepulse.image" $c.image }}
+          imagePullPolicy: {{ $c.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until wget -q -T 3 -O /dev/null "http://{{ .Values.server.service.name }}:{{ .Values.server.service.port }}/ready"; do
+                echo "waiting for the server to be ready..."
+                sleep 2
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+      {{- end }}
+      containers:
+        - name: client
+          image: {{ include "sitepulse.image" $c.image }}
+          imagePullPolicy: {{ $c.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            {{- toYaml $c.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $c.livenessProbe | nindent 12 }}
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}

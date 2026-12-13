@@ -1,0 +1,96 @@
+{{- $p := .Values.postgres -}}
+# PostgreSQL with a persistent volume. One replica; the data survives Pod restarts and, by
+# default, "helm uninstall" (postgres.persistence.keepOnUninstall).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $p.persistence.claimName }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+  {{- if $p.persistence.keepOnUninstall }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with $p.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $p.persistence.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $p.service.name }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sitepulse.selectorLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+  ports:
+    - name: postgres
+      port: {{ $p.service.port }}
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+spec:
+  replicas: 1
+  # A ReadWriteOnce volume can only be used by one Pod: stop the old Pod before starting the new one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sitepulse.selectorLabels" (dict "root" . "component" "postgres") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sitepulse.componentLabels" (dict "root" . "component" "postgres") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: {{ include "sitepulse.image" $p.image }}
+          imagePullPolicy: {{ $p.image.pullPolicy }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sitepulse.databaseSecret" . }}
+                  key: {{ .Values.database.passwordKey }}
+            # A sub-directory, because the root of a new volume can contain "lost+found".
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            {{- toYaml $p.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $p.livenessProbe | nindent 12 }}
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $p.persistence.claimName }}

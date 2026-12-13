@@ -1,0 +1,29 @@
+# Values for the local Kind cluster created from infra/kubernetes/local/kind-config.yaml.
+#
+#   helm upgrade --install sitepulse infra/helm/sitepulse -n sitepulse \
+#     -f infra/helm/sitepulse/values-kind.yaml --wait --wait-for-jobs --timeout 10m
+#
+# The images are built locally, tagged ":kind" and loaded with "kind load docker-image".
+# pullPolicy Never: Kubernetes only uses the loaded images and never contacts a registry.
+
+server:
+  image:
+    repository: sitepulse-server
+    tag: kind
+    pullPolicy: Never
+
+worker:
+  image:
+    repository: sitepulse-worker
+    tag: kind
+    pullPolicy: Never
+
+client:
+  image:
+    repository: sitepulse-client
+    tag: kind
+    pullPolicy: Never
+  service:
+    type: NodePort
+    # kind-config.yaml maps 127.0.0.1:8080 on your machine to this node port.
+    nodePort: 30080

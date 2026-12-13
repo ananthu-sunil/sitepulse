@@ -1,0 +1,27 @@
+# Non-secret settings only. Credentials come from the existing Secret (database.existingSecret).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sitepulse-config
+  labels:
+    {{- include "sitepulse.labels" . | nindent 4 }}
+data:
+  NODE_ENV: {{ .Values.config.nodeEnv | quote }}
+  PORT: {{ .Values.server.service.port | quote }}
+  DATABASE_POOL_MAX: {{ .Values.config.databasePoolMax | quote }}
+  DATABASE_IDLE_TIMEOUT_MS: {{ .Values.config.databaseIdleTimeoutMs | quote }}
+  DATABASE_CONNECTION_TIMEOUT_MS: {{ .Values.config.databaseConnectionTimeoutMs | quote }}
+  SCAN_INTERVAL_MS: {{ .Values.config.scanIntervalMs | quote }}
+  DATABASE_URL_FILE: {{ printf "%s/%s" .Values.databaseUrlFile.mountPath .Values.databaseUrlFile.fileName | quote }}
+  POSTGRES_DB: {{ .Values.database.name | quote }}
+  POSTGRES_USER: {{ .Values.database.user | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sitepulse-scripts
+  labels:
+    {{- include "sitepulse.labels" . | nindent 4 }}
+data:
+  wait-for-migrations.cjs: |-
+    {{- .Files.Get "files/wait-for-migrations.cjs" | nindent 4 }}

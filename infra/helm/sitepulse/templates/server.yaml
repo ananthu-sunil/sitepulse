@@ -1,0 +1,64 @@
+{{- $s := .Values.server -}}
+# API server. Starts only after the migrations in its image are applied (wait-for-migrations).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $s.service.name }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sitepulse.selectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $s.service.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: server
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  replicas: {{ $s.replicas }}
+  selector:
+    matchLabels:
+      {{- include "sitepulse.selectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sitepulse.componentLabels" (dict "root" . "component" "server") | nindent 8 }}
+      annotations:
+        # Restart the Pods when the settings or the wait script change.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.nodeSecurityContext.pod | nindent 8 }}
+      initContainers:
+        {{- include "sitepulse.waitForMigrations" (dict "root" . "image" $s.image) | nindent 8 }}
+      containers:
+        - name: server
+          image: {{ include "sitepulse.image" $s.image }}
+          imagePullPolicy: {{ $s.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $s.service.port }}
+          envFrom:
+            - configMapRef:
+                name: sitepulse-config
+          volumeMounts:
+            {{- include "sitepulse.databaseUrlMount" . | nindent 12 }}
+          readinessProbe:
+            {{- toYaml $s.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $s.livenessProbe | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.nodeSecurityContext.container | nindent 12 }}
+          resources:
+            {{- toYaml $s.resources | nindent 12 }}
+      volumes:
+        {{- include "sitepulse.databaseUrlVolume" . | nindent 8 }}
+        {{- include "sitepulse.scriptsVolume" . | nindent 8 }}
