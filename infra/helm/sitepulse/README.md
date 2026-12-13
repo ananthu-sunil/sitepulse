@@ -160,21 +160,75 @@ helm upgrade sitepulse infra/helm/sitepulse -n sitepulse `
 Changing a setting from the ConfigMap (for example `--set config.scanIntervalMs=10000`) restarts
 the server and worker automatically (`checksum/config` annotation).
 
-After changing **application code**, the image tag stays `kind`, so Helm sees no change. Rebuild,
-load and restart:
+### After changing application code
+
+The Deployments use the fixed tag `:kind` with `imagePullPolicy: Never`. The Kind node only has
+the images you loaded into it, so **a code change reaches the cluster only after the image has
+been rebuilt and loaded again with `kind load docker-image`**. `kubectl rollout restart` on its
+own starts new Pods from whatever `:kind` image the node already has; it never rebuilds or
+fetches anything. And because the tag does not change, `helm upgrade` alone does not restart the
+Deployments either.
+
+Which images to rebuild depends on what changed (see the `COPY` lines in `docker/*/Dockerfile`):
+
+| Changed | Rebuild and load | Then |
+|---|---|---|
+| `backend/` (shared package, **including `backend/src/db/migrations/`**) | server **and** worker | Procedure A |
+| `server/` only | server | `kubectl rollout restart deployment/server -n sitepulse` |
+| `worker/` only | worker | `kubectl rollout restart deployment/worker -n sitepulse` |
+| `client/` or `docker/client/nginx.conf` only | client | `kubectl rollout restart deployment/client -n sitepulse` |
+| `package.json` or `package-lock.json` (root or any workspace) | server, worker **and** client | Procedure A, then restart the client |
+
+Build commands (from the repository root; the same in PowerShell and Bash):
 
 ```powershell
 docker build -f docker/server/Dockerfile -t sitepulse-server:kind .
-kind load docker-image sitepulse-server:kind --name sitepulse
-helm upgrade sitepulse infra/helm/sitepulse -n sitepulse -f infra/helm/sitepulse/values-kind.yaml --wait --wait-for-jobs --timeout 10m
-kubectl rollout restart deployment/server deployment/worker -n sitepulse
+docker build -f docker/worker/Dockerfile -t sitepulse-worker:kind .
+docker build -f docker/client/Dockerfile -t sitepulse-client:kind .
 ```
 
-The upgrade runs the migration Job (with the newly loaded server image); the restart then starts
-the server and worker with the new image, and their init containers wait for any new migration.
-Using a unique tag per build (for example `--set server.image.tag=dev-2`) avoids the manual
-restart, because a changed tag is a changed Deployment.
+Load only the images you rebuilt, for example the server and worker:
 
+```powershell
+kind load docker-image sitepulse-server:kind sitepulse-worker:kind --name sitepulse
+```
+
+**Procedure A: `backend/` changes (may contain new migrations).** Both images contain the
+migration files: the migration Job runs them from the **server** image, and the worker's
+`wait-for-migrations` check reads them from the **worker** image, so rebuild and load both. Then
+run the migrations **before** restarting the application:
+
+```powershell
+# 1. Run a new migration Job. Every helm upgrade creates sitepulse-migrate-<new revision>,
+#    which uses the server image you just loaded. Server and worker are not restarted by this.
+helm upgrade sitepulse infra/helm/sitepulse -n sitepulse -f infra/helm/sitepulse/values-kind.yaml --wait --wait-for-jobs --timeout 10m
+kubectl logs job/sitepulse-migrate-<new revision> -n sitepulse -c migrate    # "Applied migration: ..." or nothing pending
+
+# 2. Start the server and worker from the new images.
+kubectl rollout restart deployment/server deployment/worker -n sitepulse
+kubectl rollout status deployment/server -n sitepulse --timeout=300s
+kubectl rollout status deployment/worker -n sitepulse --timeout=300s
+```
+
+`helm status sitepulse -n sitepulse` shows the new revision number. If you restart the server and
+worker before step 1, nothing breaks: their new Pods wait in `Init:0/1` (the image expects a
+migration that no Job has applied yet) until you run step 1, while the old Pods keep running.
+Do not delete the waiting Pods; run step 1.
+
+**Server-only changes** do not touch migrations, so a restart is enough. Any later
+`helm upgrade` runs the migration Job with the newer server image, which is harmless.
+
+**Alternative: a unique tag per build.** Tag the images, for example `sitepulse-server:dev-2`,
+load them, and pass the tag to Helm:
+
+```powershell
+helm upgrade sitepulse infra/helm/sitepulse -n sitepulse -f infra/helm/sitepulse/values-kind.yaml `
+  --set server.image.tag=dev-2 --set worker.image.tag=dev-2 --wait --wait-for-jobs --timeout 10m
+```
+
+A changed tag changes the Deployments and the migration Job together, so no restart is needed,
+and the init containers keep the order (Job first, then server and worker). Use the same tag for
+the server and worker when `backend/` changed.
 ## Rollback
 
 ```powershell
@@ -323,5 +377,10 @@ repository:
 - Upgrade to images with an extra (throwaway, 20-second) migration: new Pods waited in `Init:0/1`,
   old Pods served without interruption, switch-over after the Job completed.
 - `--dry-run=server` against the installed release validated everything and created no revision.
+- Same-tag code change with a new migration (throwaway images re-tagged `:kind`, loaded with
+  `kind load`): restarting first left the new server and worker Pods in `Init:0/1` waiting for the
+  migration while the old Pods served; the following `helm upgrade` ran `sitepulse-migrate-2` with
+  the reloaded server image (same image ID as the new server Pod) and released them. `helm upgrade`
+  by itself did not restart the Deployments.
 
 Not covered: EKS, an Ingress controller, and multiple releases in one namespace.
