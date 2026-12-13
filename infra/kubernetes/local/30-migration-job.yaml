@@ -1,0 +1,102 @@
+# Applies the database migrations once, using the existing CLI in the server image.
+# Apply this AFTER postgres is ready and BEFORE 40-server.yaml / 50-worker.yaml (see README.md).
+# A Job cannot be edited once created: to run it again, delete it first
+#   kubectl delete job sitepulse-migrate -n sitepulse
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sitepulse-migrate
+  namespace: sitepulse
+  labels:
+    app.kubernetes.io/name: sitepulse-migrate
+    app.kubernetes.io/part-of: sitepulse
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sitepulse-migrate
+        app.kubernetes.io/part-of: sitepulse
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Wait until PostgreSQL accepts connections before the migration starts.
+        - name: wait-for-postgres
+          image: postgres:17
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h postgres -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do
+                echo "waiting for postgres..."
+                sleep 2
+              done
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: POSTGRES_USER
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: migrate
+          image: sitepulse-server:kind
+          imagePullPolicy: Never
+          command: ["node", "backend/dist/db/migrate-cli.js"]
+          env:
+            - name: NODE_ENV
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: NODE_ENV
+            - name: DATABASE_URL_FILE
+              valueFrom:
+                configMapKeyRef:
+                  name: sitepulse-config
+                  key: DATABASE_URL_FILE
+          volumeMounts:
+            - name: database-url
+              mountPath: /run/secrets
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: database-url
+          secret:
+            secretName: sitepulse-database
+            items:
+              - key: database_url
+                path: database_url
+            defaultMode: 0440

@@ -1,0 +1,24 @@
+# Local Kind cluster for SitePulse (one node, runs inside Docker on your machine).
+# http://localhost:8080 -> node port 30080 -> Service "client" (see 60-client.yaml).
+# The mapping listens on 127.0.0.1 only, so nothing is reachable from other machines.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: sitepulse
+nodes:
+  - role: control-plane
+    # Pinned by digest (kind v0.33.0 release notes) so every machine gets the same Kubernetes.
+    image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8080
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+    # On Docker Desktop the API server can be slow to answer while the node starts, and
+    # kubeadm's default 1-minute limit for API calls made "kind create cluster" fail about half
+    # the time during testing. Longer limits only matter when startup is slow.
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        timeouts:
+          controlPlaneComponentHealthCheck: 4m0s
+          kubernetesAPICall: 4m0s
