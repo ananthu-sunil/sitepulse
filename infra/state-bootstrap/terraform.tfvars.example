@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (git-ignored) and edit. Do not put secrets here:
+# this configuration never needs one.
+
+# REQUIRED. S3 bucket names are unique across ALL AWS accounts and cannot be
+# renamed later. 3 to 63 lowercase letters, digits and hyphens. The placeholder
+# below is only an example of the format; replace it with your own unique name.
+state_bucket_name = "sitepulse-tfstate-REPLACE-WITH-A-UNIQUE-SUFFIX"
+
+# Optional. Defaults to ap-south-2 (the region of the SitePulse infrastructure).
+# aws_region = "ap-south-2"

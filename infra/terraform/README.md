@@ -5,8 +5,10 @@ Compose on one EC2 instance and a private PostgreSQL database. It does **not**
 deploy the application. Installing Docker on the host, copying the deployment
 scripts and running a deployment are the next milestone.
 
-Nothing here has been applied. Read the cost section before you run
-`terraform apply`.
+The core stack (network, EC2 and RDS) has been applied in the AWS account, so changes are made on top of existing
+infrastructure: read every `terraform plan` before you apply, and read the cost section for anything new.
+State is kept in S3 once the migration in [STATE-MIGRATION.md](STATE-MIGRATION.md) has been done; until then it is the local
+`terraform.tfstate` file. Do not run `terraform init -migrate-state` outside that runbook.
 
 > **Before the application is deployed:** the RDS master password rotates every
 > seven days and must not be used by the application. Create a dedicated
@@ -50,7 +52,8 @@ up, never created).
 
 ## Prerequisites
 
-1. **Terraform version: 1.17.3.** Anything from 1.9 up works, but 1.17.3 is the
+1. **Terraform version: 1.17.3.** The minimum is **1.10.0** (`required_version = ">= 1.10.0"`, needed for S3
+   native state locking), and 1.17.3 is the
    version the CI workflow (`.github/workflows/terraform-ci.yml`) installs and
    the one this configuration is tested with. If you change it, change it in
    both places.
@@ -65,8 +68,38 @@ up, never created).
    start Session Manager sessions) and, for the Session Manager CLI, the
    [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
 
+## Remote state (S3 backend)
+
+`versions.tf` declares an empty S3 backend, `backend "s3" {}`. The bucket, key and other settings are not in git: they come from
+`backend.hcl` (partial configuration), which you pass at init time.
+
+- `backend.hcl.example` is the committed template: key `sitepulse/production/terraform.tfstate`, region `ap-south-2`,
+  `encrypt = true` and `use_lockfile = true` (S3 native locking, no DynamoDB table).
+- `backend.hcl` is your local copy with the real bucket name. It is **git-ignored**; never commit it. Do not put AWS
+  access keys in it: credentials come from the normal AWS chain (`AWS_PROFILE`, SSO, environment).
+- **A fresh checkout needs it.** `terraform init` without `-backend-config=backend.hcl` cannot configure the backend.
+  Offline work (`fmt`, `validate`, `test`) uses `terraform init -backend=false` and needs no backend file.
+- The bucket is created by a separate root, [`../state-bootstrap`](../state-bootstrap/README.md), which keeps its own
+  state locally on purpose.
+- Moving the existing local state into the bucket is a one-time, manual operation with its own checklist, backups and IAM
+  permissions: **[STATE-MIGRATION.md](STATE-MIGRATION.md)**. Do not follow `terraform init -migrate-state` anywhere else.
+
 ## Quick start
 
+> **Warning: read this before running the Quick Start `terraform init`.**
+> The command `terraform init -backend-config=backend.hcl` below is only for a working directory
+> whose state is **already in S3**. It requires that:
+>
+> - the S3 state bucket already exists (created from `infra/state-bootstrap`);
+> - the production state migration has already been completed, as described in
+>   [STATE-MIGRATION.md](STATE-MIGRATION.md);
+> - `backend.hcl` exists locally and contains the correct bucket name.
+>
+> **Do not run it in the existing production working directory before following
+> [STATE-MIGRATION.md](STATE-MIGRATION.md)**: the first initialization of that directory is the
+> state migration, and it needs the backup and checks described there. Until the migration is done,
+> offline work (`fmt`, `validate`, `test`) must keep using `terraform init -backend=false`. The
+> `plan` and `apply` steps below also wait for the migration.
 ```bash
 cd infra/terraform
 
@@ -75,7 +108,7 @@ cp terraform.tfvars.example terraform.tfvars        # PowerShell: Copy-Item terr
 #    Edit it: set aws_region and allowed_app_cidrs (see "Variables" below).
 
 # 2. Download the AWS provider (versions are pinned by .terraform.lock.hcl)
-terraform init
+terraform init -backend-config=backend.hcl   # see "Remote state (S3 backend)" below
 
 # 3. Check formatting and validity (no AWS access needed)
 terraform fmt -check -recursive
@@ -90,9 +123,9 @@ terraform apply tfplan
 ```
 
 `terraform init -backend=false` is enough for `fmt`, `validate` and `test` if
-you have no credentials yet.
+you have no credentials yet (it does not touch the S3 backend or any state).
 
-`terraform.tfvars`, `tfplan`, `*.tfstate` and `.terraform/` are in `.gitignore`.
+`terraform.tfvars`, `backend.hcl`, `tfplan`, `*.tfstate` and `.terraform/` are in `.gitignore`.
 `.terraform.lock.hcl` **is** committed on purpose: it pins the provider version.
 
 ### Plan expectations for the deployment role
@@ -107,11 +140,12 @@ investigate before applying. Set `github_oidc_subject_prefix` first. Details in
 ### Continuous integration
 
 `.github/workflows/terraform-ci.yml` runs on pull requests to `main` that change
-`infra/terraform/**` (or the workflow itself). It installs Terraform 1.17.3 and
-runs `terraform fmt -check -recursive`, `terraform init -backend=false`,
-`terraform validate` and `terraform test`. It has **no AWS credentials and no
+`infra/terraform/**`, `infra/state-bootstrap/**` or the workflow itself. It installs Terraform 1.17.3 and, for **both**
+roots (a matrix of `infra/terraform` and `infra/state-bootstrap`), runs `terraform fmt -check -recursive`,
+`terraform init -backend=false -input=false`, `terraform validate` and `terraform test`. For `state-bootstrap` it also
+runs `bash tests/check-static.sh`. It has **no AWS credentials and no
 OIDC role** and never runs `plan` or `apply`; the tests use a mocked provider,
-so no AWS API is called.
+so no AWS API is called. The production S3 backend is never initialized in CI (`-backend=false` always).
 
 ## Variables
 
@@ -307,9 +341,8 @@ The user-creation SQL and the migrations were run against a stock PostgreSQL
 17.12 container with a non-superuser "master" role that owns the database: the
 application user created this way ran this repository's real migrations
 successfully and cannot create roles. The URL-building command was run with a
-fake `aws` command. **Not verified:** the Session Manager tunnel, the RDS
-`rds_superuser` master role, and the whole procedure against a real RDS
-instance, because nothing has been provisioned.
+fake `aws` command. **Not verified here:** the Session Manager tunnel, the RDS
+`rds_superuser` master role, and the whole procedure end to end against the real RDS instance.
 
 ## PostgreSQL versions
 
@@ -535,12 +568,14 @@ AZ and a Single-AZ database: this is not a high-availability design.
 
 ## State
 
-State is local by default and is not committed. It contains resource IDs, the
+State lives in the S3 bucket once [STATE-MIGRATION.md](STATE-MIGRATION.md) has been carried out (until then it is the
+local `terraform.tfstate`, which is never committed). It contains resource IDs, the
 Secrets Manager secret ARN and other infrastructure details, but **no database
 password**: the password is generated and held by RDS and Secrets Manager and is
-never passed through Terraform. Treat the state file as sensitive anyway, and
-back it up. Moving state to an S3 bucket with versioning and encryption is the
-recommended next step before more than one person or pipeline uses this stack.
+never passed through Terraform. Treat the state as sensitive anyway. The bucket is private, encrypted (SSE-S3) and
+versioned, locking uses an S3 `.tflock` object, and the state key is `sitepulse/production/terraform.tfstate`.
+The bucket itself is defined in `infra/state-bootstrap`, whose own (local) state must be backed up
+(see its README).
 
 ## Tearing down
 
