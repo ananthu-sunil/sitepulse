@@ -1,0 +1,22 @@
+# Non-secret settings only. The database password and URL live in the Secret
+# "sitepulse-database" (see README.md and secret.template.yaml.example).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sitepulse-config
+  namespace: sitepulse
+  labels:
+    app.kubernetes.io/part-of: sitepulse
+data:
+  NODE_ENV: "production"
+  PORT: "3000"
+  # Same defaults as compose.yml.
+  DATABASE_POOL_MAX: "10"
+  DATABASE_IDLE_TIMEOUT_MS: "10000"
+  DATABASE_CONNECTION_TIMEOUT_MS: "5000"
+  SCAN_INTERVAL_MS: "5000"
+  # Where the Secret is mounted in the containers (read by DATABASE_URL_FILE).
+  DATABASE_URL_FILE: "/run/secrets/database_url"
+  # PostgreSQL (the password comes from the Secret, not from here).
+  POSTGRES_DB: "sitepulse"
+  POSTGRES_USER: "sitepulse"
