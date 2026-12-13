@@ -6,6 +6,9 @@ metadata:
   name: {{ $s.service.name }}
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "server") | nindent 4 }}
+  annotations:
+    # Argo CD: after the migration hook (wave 1) has completed.
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   type: ClusterIP
   selector:
@@ -21,6 +24,9 @@ metadata:
   name: server
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "server") | nindent 4 }}
+  annotations:
+    # Argo CD: after the migration hook (wave 1) has completed.
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   replicas: {{ $s.replicas }}
   selector:

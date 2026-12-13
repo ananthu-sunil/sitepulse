@@ -71,6 +71,14 @@ Why not a Helm hook: a `pre-install` hook runs before PostgreSQL exists, and a
 `post-install`/`post-upgrade` hook runs only after Helm has already created (and, with `--wait`,
 waited for) the server and worker. Neither gives "migrations before the app".
 
+**Argo CD.** The same chart is deployed by Argo CD ([`infra/argocd`](../../argocd/README.md)), which
+renders it with `helm template`. There the Job is an Argo CD **Sync hook** in sync wave 1
+(annotations in `migration-job.yaml`; plain Helm ignores them). Argo CD recreates it on every sync,
+after PostgreSQL (wave 0) is healthy and before the server and worker (wave 2), and the client is
+wave 3. Do not use `helm upgrade` on a namespace that Argo CD manages.
+
+Failed migration attempts keep their Pods (`restartPolicy: Never`), so
+`kubectl logs job/sitepulse-migrate-<revision> -n sitepulse -c migrate` shows the error.
 The Job's name contains the release revision (`sitepulse-migrate-1`, `-2`, ...) because a Job
 cannot be changed after creation. Every install and upgrade creates a new Job and Helm deletes
 the previous one. A rollback re-creates the Job of the revision it rolls back to.

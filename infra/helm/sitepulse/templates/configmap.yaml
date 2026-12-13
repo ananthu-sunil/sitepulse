@@ -5,6 +5,9 @@ metadata:
   name: sitepulse-config
   labels:
     {{- include "sitepulse.labels" . | nindent 4 }}
+  annotations:
+    # Argo CD: apply before everything else (plain Helm ignores this annotation).
+    argocd.argoproj.io/sync-wave: "-1"
 data:
   NODE_ENV: {{ .Values.config.nodeEnv | quote }}
   PORT: {{ .Values.server.service.port | quote }}
@@ -22,6 +25,9 @@ metadata:
   name: sitepulse-scripts
   labels:
     {{- include "sitepulse.labels" . | nindent 4 }}
+  annotations:
+    # Argo CD: apply before everything else (plain Helm ignores this annotation).
+    argocd.argoproj.io/sync-wave: "-1"
 data:
   wait-for-migrations.cjs: |-
     {{- .Files.Get "files/wait-for-migrations.cjs" | nindent 4 }}

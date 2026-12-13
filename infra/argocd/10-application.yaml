@@ -1,0 +1,55 @@
+# Argo CD Application: deploys infra/helm/sitepulse from the main branch to the namespace
+# "sitepulse" on the local Kind cluster, and keeps the cluster equal to Git.
+#
+# Prerequisites (README.md): Argo CD installed in "argocd", the namespace "sitepulse" and the
+# Secret "sitepulse-database" created by hand, and the :kind images loaded into Kind.
+#
+#   kubectl apply -f infra/argocd/
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sitepulse
+  namespace: argocd
+  # No "resources-finalizer.argocd.argoproj.io" finalizer on purpose: deleting this Application
+  # leaves the SitePulse resources running instead of deleting them. The database volume also
+  # has Delete=false, so even a cascading delete keeps it.
+spec:
+  project: sitepulse
+
+  source:
+    repoURL: https://github.com/ananthu-sunil/sitepulse.git
+    targetRevision: main
+    path: infra/helm/sitepulse
+    helm:
+      # Same release name as "helm upgrade --install sitepulse ...". The Deployment selectors
+      # contain app.kubernetes.io/instance=<release name>, so this must stay "sitepulse" for
+      # Argo CD to take over a deployment that was installed with Helm.
+      releaseName: sitepulse
+      # Relative to the chart directory.
+      valueFiles:
+        - values-kind.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: sitepulse
+
+  syncPolicy:
+    automated:
+      # Delete resources that were removed from Git. The PostgreSQL PVC is excluded with
+      # Prune=false (annotation in the chart), and the hand-made Secret is not tracked at all.
+      prune: true
+      # Undo manual changes to tracked resources (kubectl edit/scale/patch).
+      selfHeal: true
+    syncOptions:
+      # Prune only after every wave has been applied and is healthy.
+      - PruneLast=true
+    # A failed sync (for example a failed migration) is retried a few times, then left failed
+    # until the next Git change or a manual sync.
+    retry:
+      limit: 3
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m
+
+  revisionHistoryLimit: 10

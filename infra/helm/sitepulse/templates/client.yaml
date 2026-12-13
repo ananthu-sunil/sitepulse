@@ -7,6 +7,9 @@ metadata:
   name: {{ $c.service.name }}
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "client") | nindent 4 }}
+  annotations:
+    # Argo CD: after the server is healthy (wave 2).
+    argocd.argoproj.io/sync-wave: "3"
 spec:
   type: {{ $c.service.type }}
   selector:
@@ -25,6 +28,9 @@ metadata:
   name: client
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "client") | nindent 4 }}
+  annotations:
+    # Argo CD: after the server is healthy (wave 2).
+    argocd.argoproj.io/sync-wave: "3"
 spec:
   replicas: {{ $c.replicas }}
   selector:

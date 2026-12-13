@@ -7,15 +7,28 @@
 #   3. The server and worker have their own init container that waits until every migration in
 #      their image is recorded in schema_migrations, so they start only after this Job.
 #
-# This is an ordinary release resource, not a Helm hook. Its name contains the release revision
-# because a Job cannot be changed after creation: every install, upgrade and rollback creates a
-# new Job, and Helm deletes the previous one. Re-running migrations is safe (applied ones are skipped).
+# Plain Helm (helm upgrade --install): an ordinary release resource, not a Helm hook. Its name
+# contains the release revision because a Job cannot be changed after creation: every install,
+# upgrade and rollback creates a new Job, and Helm deletes the previous one.
+#
+# Argo CD: renders the chart with "helm template", where .Release.Revision is always 1, so the
+# name never changes and an ordinary Job would hit "field is immutable" as soon as its spec (for
+# example the image) changed. The annotations below therefore make it an Argo CD Sync hook in
+# wave 1: Argo CD deletes the previous Job and creates a new one on EVERY sync, after wave 0
+# (PostgreSQL) is healthy and before wave 2 (server, worker). If the Job fails, the sync fails
+# and the later waves are not applied. Helm ignores these annotations.
+#
+# Re-running migrations is safe: applied migrations are skipped.
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: {{ printf "sitepulse-migrate-%d" (int .Release.Revision) }}
   labels:
     {{- include "sitepulse.componentLabels" (dict "root" . "component" "migration") | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   backoffLimit: {{ $m.backoffLimit }}
   template:
@@ -23,7 +36,10 @@ spec:
       labels:
         {{- include "sitepulse.componentLabels" (dict "root" . "component" "migration") | nindent 8 }}
     spec:
-      restartPolicy: OnFailure
+      # Never (not OnFailure): every failed attempt keeps its own Pod, so `kubectl logs` still
+      # shows why a migration failed. With OnFailure, Kubernetes terminates the Pod once the
+      # backoff limit is reached and the logs are gone.
+      restartPolicy: Never
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.nodeSecurityContext.pod | nindent 8 }}
