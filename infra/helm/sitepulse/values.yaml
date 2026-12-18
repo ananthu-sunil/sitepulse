@@ -176,6 +176,15 @@ worker:
     tag: latest
     pullPolicy: IfNotPresent
   replicas: 1
+  # The worker's own Prometheus endpoint (GET /metrics). The port is passed to the container as
+  # WORKER_METRICS_PORT, so the container port, the env var and the Service always agree.
+  metrics:
+    port: 9464
+    service:
+      # Internal ClusterIP Service that Prometheus scrapes
+      # (worker-metrics.<namespace>.svc.cluster.local:9464). Not reachable from the host.
+      name: worker-metrics
+      port: 9464
   resources:
     requests:
       cpu: 50m

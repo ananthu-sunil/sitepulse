@@ -1,6 +1,27 @@
 {{- $w := .Values.worker -}}
-# Background scanner. Starts only after the migrations in its image are applied. It has no HTTP
-# port, so there are no HTTP probes: if the process exits, Kubernetes restarts it.
+# Internal Service for the worker's metrics endpoint. Prometheus scrapes it inside the cluster;
+# it is ClusterIP only (no NodePort, no Ingress), so port 9464 is not reachable from the host.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $w.metrics.service.name }}
+  labels:
+    {{- include "sitepulse.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
+  annotations:
+    # Argo CD: same wave as the worker Deployment it selects.
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sitepulse.selectorLabels" (dict "root" . "component" "worker") | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ $w.metrics.service.port }}
+      targetPort: metrics
+---
+# Background scanner. Starts only after the migrations in its image are applied. Its only HTTP
+# port is the Prometheus metrics endpoint, which says nothing about whether scanning works, so
+# there are no HTTP probes: if the process exits, Kubernetes restarts it.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,9 +52,16 @@ spec:
         - name: worker
           image: {{ include "sitepulse.image" $w.image }}
           imagePullPolicy: {{ $w.image.pullPolicy }}
+          ports:
+            - name: metrics
+              containerPort: {{ $w.metrics.port }}
           envFrom:
             - configMapRef:
                 name: sitepulse-config
+          env:
+            # Read by worker/src/metrics/metrics-server.ts (resolveMetricsPort).
+            - name: WORKER_METRICS_PORT
+              value: {{ $w.metrics.port | quote }}
           volumeMounts:
             {{- include "sitepulse.databaseUrlMount" . | nindent 12 }}
           securityContext:
