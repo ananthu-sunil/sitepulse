@@ -1,4 +1,4 @@
-import type { Registry } from "prom-client";
+import type { Registry } from "@prometheus-io/client";
 import { createHttpMetrics, type HttpMetrics, type HttpMetricsOptions } from "./http-metrics.js";
 import { createServerRegistry, type RegistryOptions } from "./registry.js";
 

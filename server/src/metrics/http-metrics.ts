@@ -1,5 +1,5 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
-import { Counter, Gauge, Histogram, type Registry } from "prom-client";
+import { Counter, Gauge, Histogram, type Registry } from "@prometheus-io/client";
 
 /** Request duration buckets in seconds: 50 ms up to 5 s. */
 export const HTTP_DURATION_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5];

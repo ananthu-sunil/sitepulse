@@ -616,8 +616,9 @@ metrics in the application only. Prometheus itself is added in a later milestone
 
 ## How it works
 
-Both components use [`prom-client`](https://github.com/siimon/prom-client) (v15), the standard
-Prometheus client library for Node.js. It keeps metric values in memory inside the process and
+Both components use [`@prometheus-io/client`](https://github.com/prometheus/client_js) (v0.16), the
+official Prometheus client library for Node.js (formerly published as `prom-client`, which is now
+deprecated). It requires Node.js 22 or newer. It keeps metric values in memory inside the process and
 renders them as plain text in the **Prometheus exposition format** when someone requests
 `GET /metrics`. Prometheus then *pulls* ("scrapes") that endpoint on a schedule. The application
 never pushes data anywhere.
@@ -629,11 +630,11 @@ never pushes data anywhere.
 | **Histogram** | A distribution of observed values, counted into fixed buckets. Gives percentiles (p95 latency) and averages. Each histogram is exposed as `_bucket`, `_sum` and `_count` series. | `sitepulse_http_request_duration_seconds` |
 
 Each component has its **own registry** (the in-memory set of metrics). Nothing uses
-prom-client's global registry, so the server's and worker's metrics never mix, and tests can create
+the library's global registry, so the server's and worker's metrics never mix, and tests can create
 as many apps as they like without "metric already registered" errors. Both also register the
 **default Node.js metrics** (`collectDefaultMetrics()`): `process_cpu_seconds_total`,
 `process_resident_memory_bytes`, `process_start_time_seconds` (uptime), `nodejs_heap_*`,
-`nodejs_eventloop_lag_*`, `nodejs_gc_duration_seconds` and more.
+`nodejs_eventloop_lag_*`, `nodejs_eventloop_utilization_*`, `nodejs_gc_duration_seconds` and more.
 
 All durations are in **seconds** and all timestamps are **Unix time in seconds**, as Prometheus
 conventions require.
@@ -733,10 +734,12 @@ The metrics describe the system's internals (traffic patterns, error rates, memo
 and are useful to an attacker. They have no authentication and are not meant for users:
 
 - **Compose and production (EC2):** only the client (Nginx, port 8080) is published. Nginx forwards
-  `/api/*` to the server, so **`/api/metrics` is currently reachable through Nginx** like every
-  other server path. Blocking it there is left for the later milestone that adds scraping (this
-  milestone does not change Nginx). In production the security group already limits port 8080 to
-  `allowed_app_cidrs`. The worker's port 9464 is not published anywhere.
+  `/api/*` to the server, **except the metrics path**: `docker/client/nginx.conf` answers
+  `/api/metrics` itself with **404**, in any letter case and with or without a trailing slash
+  (Express would match all of those), and Nginx normalises `%XX`, `//` and `../` before matching.
+  The server's own `/metrics` on port 3000 is unchanged and reachable only from inside the Docker
+  network, which is where Prometheus will scrape it. The worker's port 9464 is not published
+  anywhere. `scripts/tests/check-nginx-metrics.sh` proves this in CI (see [Tests](#tests)).
 - **Kubernetes (Kind):** no Service, NodePort or Ingress points at 9464, and none was added. A later
   milestone lets Prometheus scrape the Pods from inside the cluster.
 
@@ -751,10 +754,11 @@ configuration or credentials (tested).
 Invoke-WebRequest http://localhost:3000/metrics -UseBasicParsing | Select-Object -ExpandProperty Content
 ```
 
-**API server, Docker Compose.** Port 3000 is not published to the host; use the Nginx route:
+**API server, Docker Compose.** Port 3000 is not published to the host, and `/api/metrics` through
+Nginx answers 404 on purpose. Query the server from inside its own container:
 
 ```powershell
-(Invoke-WebRequest http://localhost:8080/api/metrics -UseBasicParsing).Content -split "`n" | Select-String '^sitepulse_'
+docker compose exec server node -e "fetch('http://127.0.0.1:3000/metrics').then(r => r.text()).then(t => console.log(t))"
 ```
 
 **Worker, Docker Compose.** Port 9464 is **not** published to the host. Query it from inside the
@@ -812,6 +816,13 @@ $m | Select-String '^sitepulse_scans_total|^sitepulse_worker_'
   - it keeps scanning if its metrics port is taken.
 - `*/src/test/exposition.ts`: a small strict parser that every test uses to prove the output is
   valid exposition format, not just text containing a metric name.
+- `scripts/tests/check-nginx-metrics.sh` (CI, after the image builds; needs Docker):
+  - runs the real server and client images on a private network;
+  - checks that 11 spellings of `/api/metrics` get Nginx's own 404, including `/METRICS`, `/metrics/`, `//metrics`, `%6detrics` and `../`;
+  - checks that the server's internal `/metrics`, `/api/health`, `/api/ready`, `/api/targets/...`, `/api/metricsx` and the frontend still work;
+  - runs `nginx -t`.
+
+  Locally: `bash scripts/tests/check-nginx-metrics.sh sitepulse-server:metrics sitepulse-client:metrics`.
 
 ---
 

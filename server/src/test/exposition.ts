@@ -32,7 +32,7 @@ const SUFFIXES: Record<string, string[]> = {
 
 function parseValue(token: string, line: string): number {
   // Prometheus parses values with Go's ParseFloat, which accepts these special values in any
-  // letter case. prom-client writes "Nan" (for example the event loop mean before any sample).
+  // letter case. @prometheus-io/client writes "Nan" (for example the event loop mean before any sample).
   const special = token.toLowerCase();
 
   if (special === "+inf" || special === "inf" || special === "+infinity" || special === "infinity") return Infinity;

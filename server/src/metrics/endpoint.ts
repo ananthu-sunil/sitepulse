@@ -1,5 +1,5 @@
 import type { RequestHandler } from "express";
-import type { Registry } from "prom-client";
+import type { Registry } from "@prometheus-io/client";
 
 /**
  * GET /metrics handler: renders the registry in the Prometheus text exposition format.
@@ -14,7 +14,7 @@ export function createMetricsHandler(registry: Registry): RequestHandler {
       const body = await registry.metrics();
 
       // end() instead of send(): send() rewrites the Content-Type parameters and adds an ETag,
-      // and every scrape has a new body. This sends exactly the type prom-client defines.
+      // and every scrape has a new body. This sends exactly the type @prometheus-io/client defines.
       res.status(200).set("Content-Type", registry.contentType).end(body);
     } catch (error) {
       console.error("Failed to collect metrics:", error);

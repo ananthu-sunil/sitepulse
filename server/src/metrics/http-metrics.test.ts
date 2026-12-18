@@ -3,7 +3,7 @@ import type { Request, Response } from "express";
 import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Registry } from "prom-client";
+import { Registry } from "@prometheus-io/client";
 import { parseExposition, sampleValue } from "../test/exposition.js";
 import {
   ABORTED_STATUS_CODE,
