@@ -1,12 +1,13 @@
-# SitePulse observability: Prometheus and kube-state-metrics (local Kind)
+# SitePulse observability: Prometheus, kube-state-metrics and Grafana (local Kind)
 
 This chart collects and stores metrics for SitePulse on the local Kind cluster. It is deployed
 only by the Argo CD Application `sitepulse-observability` (`infra/argocd/30-observability-application.yaml`)
 into the namespace `observability`. Nothing in it is reachable from outside the cluster.
 
-It is deliberately small: two components, no operator, no CRDs. **Not included:** Grafana,
-Alertmanager, alert rules, the Prometheus Operator, Node Exporter, cAdvisor. Those belong to
-later milestones.
+It is deliberately small: three components, no operator, no CRDs. Prometheus collects and stores,
+kube-state-metrics reports Kubernetes object state, and Grafana shows both on a dashboard that is
+provisioned from Git ([Grafana](#grafana)). **Not included:** Alertmanager, alert rules, the
+Prometheus Operator, Node Exporter, cAdvisor. Those belong to later milestones.
 
 ## Why two components
 
@@ -64,6 +65,7 @@ discovery and no Kubernetes API access at all: it runs without a ServiceAccount 
 |---|---|---|
 | Prometheus | `quay.io/prometheus/prometheus:v3.13.7` | Official image. v3.13 is the current **LTS** line, supported until 2027-07-31 ([release cycle](https://prometheus.io/docs/introduction/release-cycle/)); v3.13.7 is its latest patch ([releases](https://github.com/prometheus/prometheus/releases)). The newer v3.17.0 was two days old at the time of writing. |
 | kube-state-metrics | `registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0` | Official image, latest release ([releases](https://github.com/kubernetes/kube-state-metrics/releases)). The [compatibility matrix](https://github.com/kubernetes/kube-state-metrics#compatibility-matrix) pairs it with client-go v1.37; the maintainers support only the latest release. The cluster runs Kubernetes v1.36.4. |
+| Grafana | `grafana/grafana:13.4.0` | Official Grafana OSS image, latest stable release (2026-12-08, [releases](https://github.com/grafana/grafana/releases)). |
 
 Tags are pinned. The chart refuses `latest`, `main`, `master` and empty tags. CI checks the
 Prometheus configuration with the `promtool` of the same image.
@@ -74,10 +76,14 @@ Prometheus configuration with the `promtool` of the same image.
 infra/helm/observability/
 ├── Chart.yaml
 ├── values.yaml                        all settings, documented inline
+├── dashboards/
+│   └── sitepulse-overview.json        the Grafana dashboard (provisioned from Git)
 └── templates/
     ├── _helpers.tpl                   labels, pinned-image guard, KSM collector -> API group map
     ├── prometheus-configmap.yaml      prometheus.yml (the four scrape jobs)
     ├── prometheus.yaml                PVC prometheus-data, Service prometheus, Deployment prometheus
+    ├── grafana.yaml                   PVC grafana-data, Service grafana, Deployment grafana
+    ├── grafana-provisioning.yaml      ConfigMaps: datasource, dashboard provider, dashboards
     └── kube-state-metrics.yaml        ServiceAccount, ClusterRole, ClusterRoleBinding, Service, Deployment
 ```
 
@@ -212,6 +218,188 @@ Paste into the Graph page. They return data once the targets have been scraped a
 
 The server's `/health` and `/ready` counters grow by themselves: Kubernetes' probes call them.
 
+## Grafana
+
+Grafana draws the dashboards. It is a third component of this chart, managed by the same Argo CD
+Application, in the same namespace. It only **reads** from Prometheus and stores nothing about
+metrics itself.
+
+```text
+ Git: infra/helm/observability/dashboards/*.json, templates/grafana-provisioning.yaml
+        |  Argo CD sync
+        v
+ ConfigMaps grafana-datasources, grafana-dashboard-providers, grafana-dashboards
+        |  mounted read-only into the Pod
+        v
+ Deployment grafana (grafana/grafana:13.4.0, :3000) ---- PVC grafana-data (1Gi): users, sessions
+        |  datasource "Prometheus", uid sitepulse-prometheus (server-side queries)
+        v
+ http://prometheus.observability.svc.cluster.local:9090
+```
+
+**Version:** `grafana/grafana:13.4.0`, the official Grafana OSS image and the latest stable release
+(2026-12-08, [releases](https://github.com/grafana/grafana/releases)). The tag is pinned exactly; the
+chart refuses `latest`.
+
+### Provisioning (nothing is created in the UI)
+
+Grafana's native [file provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/)
+reads three ConfigMaps at startup (`templates/grafana-provisioning.yaml`):
+
+| ConfigMap | Mounted at | Content |
+|---|---|---|
+| `grafana-datasources` | `/etc/grafana/provisioning/datasources` | One datasource: Prometheus at `http://prometheus.observability.svc.cluster.local:9090`, **uid `sitepulse-prometheus`**, default, read-only (`editable: false`), `access: proxy` (the Grafana server queries Prometheus; your browser never talks to it). |
+| `grafana-dashboard-providers` | `/etc/grafana/provisioning/dashboards` | A `file` provider: folder "SitePulse", path `/etc/grafana/dashboards/sitepulse`, `allowUiUpdates: false`, `disableDeletion: true`. |
+| `grafana-dashboards` | `/etc/grafana/dashboards/sitepulse` | Every `dashboards/*.json` file of this chart, included with `.Files.Glob`. |
+
+The fixed datasource uid is what makes this reproducible: every panel in the JSON refers to
+`sitepulse-prometheus` instead of an ID that Grafana would generate. No sidecar, no download from
+grafana.com, no API calls.
+
+**Changing a dashboard:** edit the JSON in Git and merge. The `checksum/provisioning` annotation
+changes, so Argo CD rolls the Pod and Grafana loads the new file. You can explore and use
+"Save as" in the UI, but the provisioned dashboard itself cannot be overwritten or deleted there:
+Git is the source of truth. To design a panel interactively, build it in a scratch dashboard,
+export the JSON and copy it into the file.
+
+### Security
+
+The same conventions as Prometheus: non-root (the image's `grafana` user, uid 472, with
+`fsGroup: 472` for the volume), `RuntimeDefault` seccomp, no privilege escalation, all capabilities
+dropped, read-only root filesystem (logs go to stdout, `/tmp` is a small `emptyDir`), and
+`automountServiceAccountToken: false`. It uses the namespace's default ServiceAccount, with no
+token and no RBAC, because Grafana never talks to the Kubernetes API. The Service is ClusterIP
+only. Anonymous access, sign-up, usage reporting and update checks are disabled.
+
+The **admin password is never in Git**. The Deployment reads it from the Secret `grafana-admin`
+(key `admin-password`) with `secretKeyRef`. The chart renders no Secret, and the AppProject would not
+allow one anyway.
+
+`grafana-data` (1Gi) keeps Grafana's SQLite database (users, preferences, sessions). It has the
+same `Prune=false,Delete=false` protection as `prometheus-data`. Dashboards and the datasource are
+**not** stored there; they come from Git on every start.
+
+### Grafana admin Secret (before the first sync)
+
+Create it once, by hand, in the `observability` namespace. A random password, never printed or
+saved to a file:
+
+**PowerShell:**
+
+```powershell
+kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
+$bytes = New-Object byte[] 24
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$pw = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+kubectl create secret generic grafana-admin -n observability --from-literal=admin-password=$pw
+$pw | Set-Clipboard                     # paste it into your password manager now
+Remove-Variable pw, bytes
+```
+
+**Bash/WSL:**
+
+```bash
+kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
+pw="$(openssl rand -hex 24)"
+kubectl create secret generic grafana-admin -n observability --from-literal=admin-password="$pw"
+echo "store it now: $pw"; unset pw
+```
+
+Read it back later without printing it to the screen:
+
+```powershell
+$b64 = kubectl get secret grafana-admin -n observability -o jsonpath='{.data.admin-password}'
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | Set-Clipboard; Remove-Variable b64
+```
+
+Without the Secret, the Grafana Pod stays in `CreateContainerConfigError` (the rest of the chart is
+unaffected).
+
+Grafana uses the password only when it **creates** its database on the first start. To change it
+later, update the Secret **and** reset it in Grafana, because the database on the PVC keeps the old one:
+
+```powershell
+kubectl exec -n observability deploy/grafana -- grafana cli --homepath /usr/share/grafana admin reset-admin-password "<new password>"
+```
+
+### Access Grafana
+
+```bash
+kubectl port-forward -n observability svc/grafana 3000:3000
+```
+
+Open <http://localhost:3000>, log in as **`admin`** with the password from the Secret. The dashboard is
+under **Dashboards > SitePulse > SitePulse — Application & Infrastructure Overview**, or directly at
+<http://localhost:3000/d/sitepulse-overview>. **Connections > Data sources > Prometheus > Test**
+should say "Successfully queried the Prometheus API".
+
+**First start is slow:** Grafana 13 creates its database with about 770 SQLite migrations. In testing
+on Docker Desktop (WSL2) that took 11.5 minutes; later restarts took 20 seconds. The Deployment has a
+`startupProbe` that allows up to 20 minutes, so Kubernetes does not kill it half-way. The Argo CD
+Application shows `Progressing` until then.
+
+### The dashboard
+
+`dashboards/sitepulse-overview.json`: **"SitePulse — Application & Infrastructure Overview"**, uid
+`sitepulse-overview`, last hour, refresh every 30 s, 21 panels in three rows. `$__rate_interval` is
+Grafana's rate window, at least four scrape intervals (the datasource sets `timeInterval: 15s`).
+
+**API server**
+
+| Panel | Query |
+|---|---|
+| Request rate | `sum(rate(sitepulse_http_requests_total[$__rate_interval]))` |
+| 5xx error ratio | `(sum(rate(sitepulse_http_requests_total{status_code=~"5.."}[$__rate_interval])) or vector(0)) / clamp_min(sum(rate(sitepulse_http_requests_total[$__rate_interval])), 1e-9)` |
+| Latency p95 | `histogram_quantile(0.95, sum by (le) (rate(sitepulse_http_request_duration_seconds_bucket[$__rate_interval])))` |
+| Requests in progress | `sum(sitepulse_http_requests_in_progress)` |
+| Requests per second by route / by status code | `sum by (route) (rate(sitepulse_http_requests_total[$__rate_interval]))`, same `by (status_code)` |
+| Latency p50 / p95 / p99, p95 by route | `histogram_quantile(q, sum by (le[, route]) (rate(sitepulse_http_request_duration_seconds_bucket[$__rate_interval])))` |
+
+**Worker**
+
+| Panel | Query |
+|---|---|
+| Worker heartbeat age | `time() - max(sitepulse_worker_last_heartbeat_timestamp_seconds)` |
+| Last scan age (any outcome) | `time() - max(sitepulse_worker_last_scan_timestamp_seconds > 0)` |
+| Last successful scan age | `time() - max(sitepulse_worker_last_successful_scan_timestamp_seconds > 0)` |
+| Scan failure ratio | `sum(rate(sitepulse_scans_total{outcome="failure"}[$__rate_interval])) / clamp_min(sum(rate(sitepulse_scans_total[$__rate_interval])), 1e-9)` |
+| Scans per second: success vs failure | `sum by (outcome) (rate(sitepulse_scans_total[$__rate_interval]))` |
+| Scan duration p50 / p95 | `histogram_quantile(q, sum by (le) (rate(sitepulse_scan_duration_seconds_bucket[$__rate_interval])))` |
+| Worker liveness vs progress | heartbeat age and last successful scan age on one graph |
+
+**Alive vs. working:** the heartbeat comes from its own 5 s timer, so a fresh heartbeat only proves
+the process is running. The last-successful-scan age proves scans complete. Heartbeat fresh but
+successful-scan age climbing means the worker is alive but not doing its job. `> 0` hides the
+timestamps' initial value 0, so "never scanned yet" shows "No data" instead of 56 years. With no
+active targets, there are no scans, so both scan ages grow on purpose.
+
+**Kubernetes and scrape health** (kube-state-metrics and Prometheus' own `up`)
+
+| Panel | Query |
+|---|---|
+| Scrape targets | `up` (UP/DOWN per job) |
+| SitePulse Pods by phase | `sum by (phase) (kube_pod_status_phase{namespace="sitepulse"}) > 0` |
+| PersistentVolumeClaims | `max by (namespace, persistentvolumeclaim) (kube_persistentvolumeclaim_status_phase{namespace=~"sitepulse\|observability", phase="Bound"})` |
+| Deployments: desired vs available | `kube_deployment_spec_replicas{namespace="sitepulse"}` and `kube_deployment_status_replicas_available{namespace="sitepulse"}` |
+| Container restarts (last hour) | `sum by (pod, container) (increase(kube_pod_container_status_restarts_total{namespace="sitepulse"}[1h]))` |
+| Missing replicas and total restarts | `sum by (deployment) (spec - available)` and `sum by (pod, container) (kube_pod_container_status_restarts_total{...})` |
+
+There are **no CPU or memory panels**: Node Exporter and cAdvisor are not deployed, so those
+metrics do not exist here. `scripts/tests/check-grafana-dashboard.py` fails if one is added.
+
+### Troubleshooting Grafana
+
+| Symptom | Cause and fix |
+|---|---|
+| Pod `CreateContainerConfigError` | The Secret `grafana-admin` (key `admin-password`) is missing. Create it (above); the Pod starts by itself. |
+| Pod `Running` but not ready for many minutes on the first start | Database migrations. `kubectl logs deploy/grafana -n observability` shows `Executing migration`. Wait; the startup probe allows 20 minutes. |
+| Pod `Pending` | `kubectl describe pvc grafana-data -n observability`. On Kind the volume binds when the Pod is scheduled. |
+| Login fails | The password in the Secret was changed after the first start. Reset it with `grafana cli ... reset-admin-password` (above). |
+| Panels show "No data" for the server/worker | Check `up` in the "Scrape targets" panel. If the SitePulse jobs are DOWN, rebuild the images (above). |
+| Datasource error "connection refused" | Prometheus is not ready: `kubectl get pods -n observability`. |
+| Dashboard missing | `kubectl logs deploy/grafana -n observability` and search for `provisioning.dashboard`. A JSON syntax error is logged there (CI would have caught it). |
+| `permission denied` on `/var/lib/grafana` | The volume is not writable for uid 472. The chart sets `fsGroup: 472`; check that the Pod's `securityContext` was not changed. |
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -223,6 +411,7 @@ The server's `/health` and `/ready` counters grow by themselves: Kubernetes' pro
 | `... is not permitted in project sitepulse-observability` | A kind outside the AppProject whitelist. Only ConfigMap, PVC, Service, ServiceAccount, Deployment, ClusterRole and ClusterRoleBinding are allowed. |
 | Prometheus Pod `Pending` | `kubectl describe pvc prometheus-data -n observability`. On Kind the volume binds when the Pod is scheduled. |
 | KSM logs `forbidden` | A collector was enabled without matching RBAC. The chart generates both from `kubeStateMetrics.collectors`, so this means the templates were edited by hand. |
+| Grafana problems | See [Troubleshooting Grafana](#troubleshooting-grafana). |
 | Data gone after a restart | It should not be: the TSDB is on the PVC (tested). Check that `prometheus-data` is still Bound to the same volume. |
 
 ## Validation in CI
@@ -232,6 +421,11 @@ The server's `/health` and `/ready` counters grow by themselves: Kubernetes' pro
 - `helm lint --strict` and `helm template` of this chart (job `helm`).
 - `kubeconform -strict` against the Kubernetes 1.36.4 schemas (job `argocd`).
 - `promtool check config` on the rendered `prometheus.yml`, run with the pinned Prometheus image.
+- `scripts/tests/check-grafana-dashboard.py`:
+  - every dashboard is valid JSON, and every panel and query uses datasource `sitepulse-prometheus`;
+  - only metric names that the server, worker and kube-state-metrics really export are used, checked against the `name:` fields in `server/src/metrics` and `worker/src/metrics`;
+  - no CPU or memory metrics are used;
+  - every query is parsed by the pinned Prometheus image, so PromQL errors fail CI.
 - `scripts/tests/check-argocd.py`: the chart renders exactly the expected resources, ClusterIP
   Services, pinned official images, a protected PVC, 7-day retention, no Prometheus token, the four
   scrape jobs, and read-only KSM RBAC without Secrets, bound only to its ServiceAccount.
@@ -248,5 +442,22 @@ cluster), with images built from this branch and both Applications pointed at th
 - Prometheus kept its samples across `kubectl rollout restart`. Self-heal restored a manually scaled
   kube-state-metrics in 6 s. `/api/metrics` through Nginx stayed 404.
 
-Not verified: the deployment on your own cluster, and Prometheus behaviour at the 7-day or
-size limit.
+**Grafana (Milestone 3)** was tested with Docker only, with no Kubernetes cluster involved:
+- PostgreSQL, the Milestone 1 server and worker images, and Prometheus with the chart's rendered
+  `prometheus.yml`. Network aliases equal to the Kubernetes DNS names, so the rendered datasource URL
+  worked unchanged.
+- Grafana 13.4.0 with the chart's rendered provisioning files, as uid 472, with a read-only root
+  filesystem and no capabilities.
+
+Results:
+- Anonymous requests got 401.
+- The datasource was provisioned read-only with uid `sitepulse-prometheus` as the default, and its
+  health check passed.
+- The dashboard loaded from the file into the "SitePulse" folder as a provisioned dashboard.
+- All 20 API and worker queries returned real data through Grafana's query API. The 7 Kubernetes
+  queries were empty, as expected without kube-state-metrics.
+- The first start took 11.5 minutes (migrations) and a restart took 20 s, hence the startup probe.
+
+Not verified: the deployment on your own cluster (Prometheus, KSM and Grafana in Kubernetes through
+Argo CD; Prometheus and KSM were tested that way in Milestone 2), the Kubernetes panels with real
+kube-state-metrics data, and Prometheus behaviour at the 7-day or size limit.

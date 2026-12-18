@@ -831,7 +831,7 @@ On the Kind cluster, Prometheus scrapes both endpoints continuously; see
 
 ---
 
-# Kubernetes Observability (Prometheus and kube-state-metrics)
+# Kubernetes Observability (Prometheus, kube-state-metrics and Grafana)
 
 On the local Kind cluster, a second Argo CD Application, `sitepulse-observability`, deploys
 `infra/helm/observability` into the namespace `observability`:
@@ -843,7 +843,15 @@ On the local Kind cluster, a second Argo CD Application, `sitepulse-observabilit
   restarts, desired vs. available replicas, nodes. It does not measure CPU or memory. It reads the
   API with a dedicated ServiceAccount and a read-only ClusterRole (`list`/`watch` on eight resource
   types, **no Secrets**).
+- **Grafana** (13.4.0) shows the dashboard **"SitePulse â€” Application & Infrastructure Overview"**:
+  - API rate, 5xx ratio and latency percentiles;
+  - worker heartbeat vs. last-successful-scan age, so a worker that is alive is told apart from one
+    that is actually scanning;
+  - scan outcomes and duration;
+  - Pods by phase, desired vs. available replicas, restarts, PVC status and scrape health.
 
+  The datasource and the dashboard are provisioned from files in Git (`dashboards/*.json`), never
+  built in the UI. The admin password comes from a hand-made Secret `grafana-admin`.
 ```text
 Argo CD -- sitepulse ---------------> namespace sitepulse:      server :3000, worker-metrics :9464
         `- sitepulse-observability -> namespace observability:  prometheus :9090 -- scrapes --+
@@ -852,6 +860,8 @@ Argo CD -- sitepulse ---------------> namespace sitepulse:      server :3000, wo
 
 Everything is ClusterIP. Open the UI with
 `kubectl port-forward -n observability svc/prometheus 9090:9090` and <http://localhost:9090>.
+Grafana: `kubectl port-forward -n observability svc/grafana 3000:3000`, then <http://localhost:3000> (user
+`admin`, password from the `grafana-admin` Secret).
 The separate AppProject `sitepulse-observability` is the only one that may create cluster-scoped
 resources, and only ClusterRoles and ClusterRoleBindings. The `sitepulse` project still allows none.
 The namespace is created by hand before the first sync.

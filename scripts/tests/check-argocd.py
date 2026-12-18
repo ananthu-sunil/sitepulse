@@ -20,8 +20,9 @@ The observability Application and AppProject (Prometheus + kube-state-metrics) a
   * that AppProject allows one repository and one namespace, exactly ClusterRole and
     ClusterRoleBinding as cluster-scoped kinds, only the namespaced kinds the chart needs, no
     Secrets and no wildcards; the original AppProject is unchanged;
-  * the rendered observability chart contains exactly Prometheus and kube-state-metrics (no other
-    monitoring component), ClusterIP Services only, pinned images, a protected Prometheus PVC,
+  * the rendered observability chart contains exactly Prometheus, kube-state-metrics and Grafana (no
+    other monitoring component), Grafana's provisioned datasource and dashboards, its admin Secret
+    reference and protected PVC, ClusterIP Services only, pinned images, a protected Prometheus PVC,
     read-only kube-state-metrics RBAC without Secrets, bound only to its own ServiceAccount, and a
     scrape configuration with the four expected jobs.
 
@@ -30,6 +31,7 @@ Needs PyYAML. Never prints Secret contents (the charts contain none; it fails if
 """
 
 import pathlib
+import re
 import sys
 
 import yaml
@@ -59,11 +61,21 @@ OBS_EXPECTED = {
     "ClusterRoleBinding/sitepulse-kube-state-metrics",
     "Service/kube-state-metrics",
     "Deployment/kube-state-metrics",
+    "PersistentVolumeClaim/grafana-data",
+    "Service/grafana",
+    "Deployment/grafana",
+    "ConfigMap/grafana-datasources",
+    "ConfigMap/grafana-dashboard-providers",
+    "ConfigMap/grafana-dashboards",
 }
 OBS_IMAGES = {
     "prometheus": "quay.io/prometheus/prometheus",
     "kube-state-metrics": "registry.k8s.io/kube-state-metrics/kube-state-metrics",
+    "grafana": "grafana/grafana",
 }
+GRAFANA_DATASOURCE_UID = "sitepulse-prometheus"
+GRAFANA_DATASOURCE_URL = "http://prometheus.observability.svc.cluster.local:9090"
+GRAFANA_ADMIN_SECRET = ("grafana-admin", "admin-password")
 OBS_SCRAPE_TARGETS = {
     "prometheus": "localhost:9090",
     "sitepulse-server": "server.sitepulse.svc.cluster.local:3000",
@@ -291,11 +303,11 @@ def check_observability(app, project, rendered):
 
     check(not any(d.get("kind") == "Secret" for d in rendered), "the observability chart renders no Secret")
     check(set(by_key) == OBS_EXPECTED,
-          "the observability chart renders exactly Prometheus and kube-state-metrics: " + ", ".join(sorted(by_key)))
+          "the observability chart renders exactly Prometheus, kube-state-metrics and Grafana: " + ", ".join(sorted(by_key)))
     check(rendered_kinds <= OBS_NAMESPACED_KINDS | OBS_CLUSTER_KINDS,
           "the observability AppProject allows every kind the chart renders")
 
-    for name in ("prometheus", "kube-state-metrics"):
+    for name in ("prometheus", "kube-state-metrics", "grafana"):
         service = (by_key.get(f"Service/{name}") or {}).get("spec") or {}
         check(service.get("type") == "ClusterIP" and not any("nodePort" in p for p in service.get("ports") or []),
               f"Service/{name} is ClusterIP only")
@@ -309,10 +321,10 @@ def check_observability(app, project, rendered):
         pod = (((by_key.get(f"Deployment/{name}") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
         images = [c.get("image", "") for c in pod.get("containers") or []]
         tag = images[0].rsplit(":", 1)[1] if len(images) == 1 and ":" in images[0] else ""
-        check(len(images) == 1 and images[0].startswith(repository + ":") and tag.startswith("v")
-              and tag not in ("latest", "main", "master"),
-              f"Deployment/{name} runs the official image pinned to a release ({', '.join(images)})")
-    check(len(all_images) == 2, "no other containers run in the observability chart (" + ", ".join(all_images) + ")")
+        check(len(images) == 1 and images[0].startswith(repository + ":")
+              and re.fullmatch(r"v?\d+\.\d+\.\d+", tag) is not None,
+              f"Deployment/{name} runs the official image pinned to an exact release ({', '.join(images)})")
+    check(len(all_images) == 3, "no other containers run in the observability chart (" + ", ".join(all_images) + ")")
 
     pvc = by_key.get("PersistentVolumeClaim/prometheus-data") or {}
     pvc_options = set(annotations(pvc).get(SYNC_OPTIONS, "").split(","))
@@ -327,6 +339,8 @@ def check_observability(app, project, rendered):
     check(prom_pod.get("automountServiceAccountToken") is False, "Prometheus does not mount a ServiceAccount token")
     check("checksum/config" in ((prom.get("metadata") or {}).get("annotations") or {}),
           "Prometheus Pod template has a config checksum (config changes roll the Pod)")
+
+    check_grafana(by_key)
 
     # Scrape configuration.
     config = yaml.safe_load(((by_key.get("ConfigMap/prometheus-config") or {}).get("data") or {}).get("prometheus.yml") or "{}")
@@ -367,6 +381,71 @@ def check_observability(app, project, rendered):
           "kube-state-metrics ClusterRoleBinding references its own ClusterRole")
     check(binding.get("subjects") == [{"kind": "ServiceAccount", "name": "kube-state-metrics", "namespace": OBS_NAMESPACE}],
           "kube-state-metrics ClusterRoleBinding binds only the kube-state-metrics ServiceAccount in observability")
+
+
+def check_grafana(by_key):
+    pvc = by_key.get("PersistentVolumeClaim/grafana-data") or {}
+    check({"Prune=false", "Delete=false"} <= set(annotations(pvc).get(SYNC_OPTIONS, "").split(",")),
+          "Grafana PVC has Prune=false and Delete=false")
+
+    template = ((by_key.get("Deployment/grafana") or {}).get("spec") or {}).get("template") or {}
+    pod = template.get("spec") or {}
+    container = (pod.get("containers") or [{}])[0]
+    security = pod.get("securityContext") or {}
+    csecurity = container.get("securityContext") or {}
+    check(pod.get("automountServiceAccountToken") is False and "serviceAccountName" not in pod,
+          "Grafana mounts no ServiceAccount token and uses no dedicated ServiceAccount")
+    check(security.get("runAsNonRoot") is True and security.get("runAsUser") == 472
+          and (security.get("seccompProfile") or {}).get("type") == "RuntimeDefault",
+          "Grafana runs as non-root uid 472 with the RuntimeDefault seccomp profile")
+    check(csecurity.get("allowPrivilegeEscalation") is False and (csecurity.get("capabilities") or {}).get("drop") == ["ALL"],
+          "Grafana disallows privilege escalation and drops all capabilities")
+    check(any(v.get("persistentVolumeClaim", {}).get("claimName") == "grafana-data" for v in pod.get("volumes") or []),
+          "Grafana stores its data on the grafana-data PVC")
+    check("checksum/provisioning" in ((template.get("metadata") or {}).get("annotations") or {}),
+          "Grafana Pod template has a provisioning checksum (Git changes roll the Pod)")
+    check(all(k in container for k in ("startupProbe", "readinessProbe", "livenessProbe")),
+          "Grafana has startup, readiness and liveness probes")
+
+    env = {e.get("name"): e for e in container.get("env") or []}
+    password = env.get("GF_SECURITY_ADMIN_PASSWORD") or {}
+    ref = (password.get("valueFrom") or {}).get("secretKeyRef") or {}
+    check((ref.get("name"), ref.get("key")) == GRAFANA_ADMIN_SECRET and "value" not in password,
+          "Grafana admin password comes only from Secret grafana-admin, key admin-password")
+    check((env.get("GF_AUTH_ANONYMOUS_ENABLED") or {}).get("value") == "false"
+          and (env.get("GF_USERS_ALLOW_SIGN_UP") or {}).get("value") == "false",
+          "Grafana disables anonymous access and sign-up")
+
+    def configmap(name, key):
+        return ((by_key.get(f"ConfigMap/{name}") or {}).get("data") or {}).get(key)
+
+    datasources = (yaml.safe_load(configmap("grafana-datasources", "datasources.yaml") or "{}") or {}).get("datasources") or []
+    check(len(datasources) == 1, "Grafana provisions exactly one datasource")
+    ds = datasources[0] if datasources else {}
+    check(ds.get("type") == "prometheus" and ds.get("uid") == GRAFANA_DATASOURCE_UID and ds.get("url") == GRAFANA_DATASOURCE_URL,
+          f"Grafana datasource is Prometheus, uid {GRAFANA_DATASOURCE_UID}, at {GRAFANA_DATASOURCE_URL}")
+    check(ds.get("isDefault") is True and ds.get("editable") is False and ds.get("access") == "proxy",
+          "Grafana datasource is the default, read-only and queried server-side (proxy)")
+
+    providers = (yaml.safe_load(configmap("grafana-dashboard-providers", "dashboards.yaml") or "{}") or {}).get("providers") or []
+    provider = providers[0] if len(providers) == 1 else {}
+    mounts = {m.get("name"): m.get("mountPath") for m in container.get("volumeMounts") or []}
+    volumes = {v.get("name"): (v.get("configMap") or {}).get("name") for v in pod.get("volumes") or []}
+    dashboards_mount = next((mounts[n] for n, cm in volumes.items() if cm == "grafana-dashboards" and n in mounts), None)
+    check(provider.get("type") == "file" and provider.get("allowUiUpdates") is False and provider.get("disableDeletion") is True,
+          "Grafana has one file dashboard provider that the UI cannot change or delete")
+    check(bool(dashboards_mount) and (provider.get("options") or {}).get("path") == dashboards_mount,
+          f"the dashboard provider reads the mounted grafana-dashboards ConfigMap ({dashboards_mount})")
+    check(mounts.get("datasources") == "/etc/grafana/provisioning/datasources"
+          and mounts.get("dashboard-providers") == "/etc/grafana/provisioning/dashboards",
+          "datasource and provider files are mounted in Grafana's provisioning directories")
+
+    rendered = ((by_key.get("ConfigMap/grafana-dashboards") or {}).get("data")) or {}
+    in_git = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / OBS_CHART_PATH / "dashboards").glob("*.json"))}
+    check(bool(in_git) and set(rendered) == set(in_git),
+          "every dashboard JSON in Git is rendered into grafana-dashboards: " + ", ".join(sorted(rendered)))
+    check(all(rendered.get(name, "").strip() == body.strip() for name, body in in_git.items()),
+          "rendered dashboards are identical to the files in Git")
 
 
 if __name__ == "__main__":
