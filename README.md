@@ -597,7 +597,221 @@ The worker:
 4. Waits for the next scheduled cycle.
 5. Repeats.
 
-The worker also handles `SIGINT` and `SIGTERM` for graceful shutdown.
+The worker also handles `SIGINT` and `SIGTERM` for graceful shutdown: it stops scheduling,
+lets the scan cycle in progress finish, stops its heartbeat and metrics endpoint, then closes the
+database pool. Its metrics are described in [Application Metrics](#application-metrics-prometheus).
+
+---
+
+# Application Metrics (Prometheus)
+
+The API server and the worker expose **Prometheus metrics**: numbers about their own behaviour
+(request rates, latencies, scan outcomes, heartbeats, memory, CPU) that a monitoring system can
+collect over time and alert on. Logs explain *what happened*. Metrics answer *how much, how often,
+how fast, and since when*, cheaply and continuously.
+
+Without them, SitePulse cannot answer basic operational questions: is the API getting slower? Is
+the worker still scanning, or did it hang? How many scans are failing? This milestone adds the
+metrics in the application only. Prometheus itself is added in a later milestone.
+
+## How it works
+
+Both components use [`prom-client`](https://github.com/siimon/prom-client) (v15), the standard
+Prometheus client library for Node.js. It keeps metric values in memory inside the process and
+renders them as plain text in the **Prometheus exposition format** when someone requests
+`GET /metrics`. Prometheus then *pulls* ("scrapes") that endpoint on a schedule. The application
+never pushes data anywhere.
+
+| Type | What it represents | Example here |
+|---|---|---|
+| **Counter** | A number that only goes up (resets to 0 on restart). You look at its *rate*. | `sitepulse_http_requests_total` |
+| **Gauge** | A value that goes up and down, or a "last time X happened" timestamp. | `sitepulse_http_requests_in_progress`, `sitepulse_worker_last_heartbeat_timestamp_seconds` |
+| **Histogram** | A distribution of observed values, counted into fixed buckets. Gives percentiles (p95 latency) and averages. Each histogram is exposed as `_bucket`, `_sum` and `_count` series. | `sitepulse_http_request_duration_seconds` |
+
+Each component has its **own registry** (the in-memory set of metrics). Nothing uses
+prom-client's global registry, so the server's and worker's metrics never mix, and tests can create
+as many apps as they like without "metric already registered" errors. Both also register the
+**default Node.js metrics** (`collectDefaultMetrics()`): `process_cpu_seconds_total`,
+`process_resident_memory_bytes`, `process_start_time_seconds` (uptime), `nodejs_heap_*`,
+`nodejs_eventloop_lag_*`, `nodejs_gc_duration_seconds` and more.
+
+All durations are in **seconds** and all timestamps are **Unix time in seconds**, as Prometheus
+conventions require.
+
+## API server metrics: `GET /metrics` on port 3000
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `sitepulse_http_requests_total` | counter | `method`, `route`, `status_code` | Completed requests. |
+| `sitepulse_http_request_duration_seconds` | histogram | `method`, `route`, `status_code` | Request duration. Buckets: 0.05, 0.1, 0.25, 0.5, 1, 2, 5 s. |
+| `sitepulse_http_requests_in_progress` | gauge | none | Requests currently being handled. |
+
+Implementation: `server/src/metrics/`. The middleware is registered in `server/src/app.ts`.
+
+- **`route` is the route template** (`/targets/:id/scans`), never the URL (`/targets/42/scans?limit=5`).
+  A request that matches no route is labelled `unmatched`.
+- **`method`** is a standard HTTP method, or `OTHER`.
+- **`status_code`** is the response status. If the client disconnects before the response is sent,
+  the request is still completed once and labelled `499` (the nginx convention).
+- Failed requests (4xx, 5xx, thrown errors) are measured like any other. The in-progress gauge is
+  decremented exactly once per request, whichever of the response's `finish` or `close` events
+  comes first.
+- `/metrics` is registered **before** the metrics middleware, so scrapes do not count as traffic.
+  If collection fails it answers `500 Failed to collect metrics`, without error details.
+
+## Worker metrics: `GET /metrics` on port 9464
+
+The worker had no HTTP server, so it now runs a minimal one (`node:http`, no framework) that serves
+only `GET`/`HEAD /metrics`. Other paths answer 404, other methods 405. The port is
+`WORKER_METRICS_PORT`, default **9464** (the port conventionally used for Node.js Prometheus
+exporters). If the port cannot be bound, the worker logs the error and keeps scanning without the
+endpoint: losing metrics must not stop websites from being monitored.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `sitepulse_scans_total` | counter | `outcome` = `success` \| `failure` | Completed scans. Both series exist from start-up with value 0. |
+| `sitepulse_scan_duration_seconds` | histogram | none | Duration of every scan, both outcomes. Buckets: 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 s (the scanner's own timeout is 5 s). |
+| `sitepulse_worker_last_scan_timestamp_seconds` | gauge | none | When the latest scan completed, any outcome. 0 until the first scan. |
+| `sitepulse_worker_last_successful_scan_timestamp_seconds` | gauge | none | When the latest **successful** scan completed. 0 until the first success. |
+| `sitepulse_worker_last_heartbeat_timestamp_seconds` | gauge | none | The worker's latest heartbeat (see below). |
+
+Implementation: `worker/src/metrics/`. Wiring: `worker/src/worker.ts` and `worker/src/scan-cycle.ts`.
+
+**What "success" and "failure" mean.** The outcome comes from the existing scan code, unchanged:
+
+- **success**: `performScan()` returned, so the scan ran and its result was saved. *A website
+  that is DOWN is still a successful scan*: the worker did its job and recorded "down". Website
+  availability is application data, already served by `/targets/:id/status`.
+- **failure**: `performScan()` threw, so the scan did not complete (for example a database error,
+  or a target deleted or deactivated between listing and scanning). The worker logs the error and
+  continues with the next target, exactly as before.
+
+Measuring is done around each `performScan()` call in `runScanCycle()`. The scanning logic itself
+is unchanged. If recording a metric ever failed, the error is logged and scanning continues.
+
+## How the worker heartbeat works
+
+A separate timer, independent of the scan loop, sets
+`sitepulse_worker_last_heartbeat_timestamp_seconds` to "now" at start-up and then **every 5
+seconds**. It keeps ticking when there are no targets and between scan cycles.
+
+It answers a different question from the scan timestamps:
+
+| Situation | Heartbeat | Last scan |
+|---|---|---|
+| Healthy, targets configured | fresh | fresh |
+| Healthy, no targets yet | fresh | old or 0 |
+| Scan loop stuck (for example a hung query) | fresh | getting old |
+| Process frozen or event loop blocked | getting old | getting old |
+| Process gone | scrape fails (`up == 0`) | |
+
+So "heartbeat old" means the process is not functioning, and "heartbeat fresh, last scan old while
+targets exist" means the scan loop is stuck. The age is computed in PromQL, for example
+`time() - sitepulse_worker_last_heartbeat_timestamp_seconds > 60`. Alerts come in a later milestone.
+
+## Bounded label cardinality
+
+Every distinct combination of label values is a separate time series that Prometheus stores and
+indexes. A label such as the full URL, a target ID or an error message creates a new series for
+every new value: memory and storage grow without limit, queries get slow, and a client probing
+random URLs could inflate the metrics on purpose. So the labels only ever take a small, fixed set of
+values:
+
+| Label | Possible values |
+|---|---|
+| `method` | GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, OTHER |
+| `route` | the route templates in `server/src/app.ts` and the routers, plus `unmatched` |
+| `status_code` | HTTP status codes actually returned (plus `499`) |
+| `outcome` | `success`, `failure`; anything else is rejected at runtime |
+
+Target IDs, URLs, query strings and error texts are never labels. They belong in logs and in the
+database. Tests check this explicitly.
+
+## Why `/metrics` is internal
+
+The metrics describe the system's internals (traffic patterns, error rates, memory, Node.js version)
+and are useful to an attacker. They have no authentication and are not meant for users:
+
+- **Compose and production (EC2):** only the client (Nginx, port 8080) is published. Nginx forwards
+  `/api/*` to the server, so **`/api/metrics` is currently reachable through Nginx** like every
+  other server path. Blocking it there is left for the later milestone that adds scraping (this
+  milestone does not change Nginx). In production the security group already limits port 8080 to
+  `allowed_app_cidrs`. The worker's port 9464 is not published anywhere.
+- **Kubernetes (Kind):** no Service, NodePort or Ingress points at 9464, and none was added. A later
+  milestone lets Prometheus scrape the Pods from inside the cluster.
+
+The endpoints contain only numbers and the bounded labels above: no URLs, target IDs,
+configuration or credentials (tested).
+
+## Inspecting the metrics locally
+
+**API server, local development** (`npm run dev --workspace=server`, port 3000 from `.env`):
+
+```powershell
+Invoke-WebRequest http://localhost:3000/metrics -UseBasicParsing | Select-Object -ExpandProperty Content
+```
+
+**API server, Docker Compose.** Port 3000 is not published to the host; use the Nginx route:
+
+```powershell
+(Invoke-WebRequest http://localhost:8080/api/metrics -UseBasicParsing).Content -split "`n" | Select-String '^sitepulse_'
+```
+
+**Worker, Docker Compose.** Port 9464 is **not** published to the host. Query it from inside the
+container, using the worker image's own Node.js:
+
+```powershell
+docker compose exec worker node -e "fetch('http://127.0.0.1:9464/metrics').then(r => r.text()).then(t => console.log(t))"
+```
+
+**Worker, local development** (`npm run dev --workspace=worker`):
+
+```powershell
+Invoke-WebRequest http://localhost:9464/metrics -UseBasicParsing | Select-Object -ExpandProperty Content
+```
+
+**Kind cluster.** The `:kind` images in the cluster predate the metrics: rebuild and load them first
+(see `infra/helm/sitepulse/README.md`). Then, each in a separate terminal (leave it running):
+
+```powershell
+kubectl port-forward deployment/server 3000:3000 -n sitepulse
+kubectl port-forward deployment/worker 9464:9464 -n sitepulse
+```
+
+and open `http://localhost:3000/metrics` and `http://localhost:9464/metrics`.
+
+Useful filter:
+
+```powershell
+$m = (Invoke-WebRequest http://localhost:9464/metrics -UseBasicParsing).Content -split "`n"
+$m | Select-String '^sitepulse_scans_total|^sitepulse_worker_'
+```
+
+## Tests
+
+`npm test` runs them with the rest of the suite. The server tests need the test database, as before.
+
+- `server/src/metrics/*.test.ts`:
+  - route templates and the `unmatched` value;
+  - counting and duration, including failed requests;
+  - the in-progress gauge, with a real in-flight request and a disconnected client;
+  - scrapes are not counted;
+  - the 500 path;
+  - no credentials in the output;
+  - default metrics;
+  - independent registries.
+- `worker/src/metrics/*.test.ts`, `worker/src/scan-cycle-metrics.test.ts`:
+  - success and failure counting, durations for both outcomes;
+  - timestamps on a fake clock;
+  - the heartbeat with fake timers, including while idle and its `stop()`;
+  - the HTTP endpoint, including 404/405/500, close and keep-alive, and a port already in use.
+- `worker/src/worker-lifecycle.test.ts`:
+  - importing the metrics modules starts nothing;
+  - the real worker process serves `/metrics` and exits with code 0 on `SIGTERM`. These run on
+    Linux/macOS only (CI is Linux), because a Windows process cannot be sent a signal its handlers see;
+  - it keeps scanning if its metrics port is taken.
+- `*/src/test/exposition.ts`: a small strict parser that every test uses to prove the output is
+  valid exposition format, not just text containing a metric name.
 
 ---
 

@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@sitepulse/backend": "1.0.0",
-    "pg": "^8.23.0"
+    "pg": "^8.23.0",
+    "prom-client": "^15.1.3"
   }
 }
