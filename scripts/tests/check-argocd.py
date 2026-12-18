@@ -13,8 +13,20 @@ decisions that keep the GitOps setup safe and that a schema cannot express:
     Job is a Sync hook that is recreated on every sync, the PVC can never be pruned or deleted,
     and no Secret is rendered.
 
-Usage: check-argocd.py <rendered-chart.yaml>
-Needs PyYAML. Never prints Secret contents (the chart contains none; it fails if one appears).
+The observability Application and AppProject (Prometheus + kube-state-metrics) are checked too:
+
+  * the Application points at main, infra/helm/observability and only the observability
+    namespace, through its own AppProject, without a cascading-delete finalizer;
+  * that AppProject allows one repository and one namespace, exactly ClusterRole and
+    ClusterRoleBinding as cluster-scoped kinds, only the namespaced kinds the chart needs, no
+    Secrets and no wildcards; the original AppProject is unchanged;
+  * the rendered observability chart contains exactly Prometheus and kube-state-metrics (no other
+    monitoring component), ClusterIP Services only, pinned images, a protected Prometheus PVC,
+    read-only kube-state-metrics RBAC without Secrets, bound only to its own ServiceAccount, and a
+    scrape configuration with the four expected jobs.
+
+Usage: check-argocd.py <rendered-sitepulse.yaml> <rendered-observability.yaml>
+Needs PyYAML. Never prints Secret contents (the charts contain none; it fails if one appears).
 """
 
 import pathlib
@@ -28,6 +40,37 @@ REPO_URL = "https://github.com/ananthu-sunil/sitepulse.git"
 CHART_PATH = "infra/helm/sitepulse"
 NAMESPACE = "sitepulse"
 IN_CLUSTER = "https://kubernetes.default.svc"
+
+APP_NAME = "sitepulse"
+OBS_APP_NAME = "sitepulse-observability"
+OBS_PROJECT_NAME = "sitepulse-observability"
+OBS_CHART_PATH = "infra/helm/observability"
+OBS_NAMESPACE = "observability"
+OBS_CLUSTER_KINDS = {("rbac.authorization.k8s.io", "ClusterRole"), ("rbac.authorization.k8s.io", "ClusterRoleBinding")}
+OBS_NAMESPACED_KINDS = {("", "ConfigMap"), ("", "PersistentVolumeClaim"), ("", "Service"), ("", "ServiceAccount"), ("apps", "Deployment")}
+# Everything the observability chart may render: Prometheus and kube-state-metrics, nothing else.
+OBS_EXPECTED = {
+    "ConfigMap/prometheus-config",
+    "PersistentVolumeClaim/prometheus-data",
+    "Service/prometheus",
+    "Deployment/prometheus",
+    "ServiceAccount/kube-state-metrics",
+    "ClusterRole/sitepulse-kube-state-metrics",
+    "ClusterRoleBinding/sitepulse-kube-state-metrics",
+    "Service/kube-state-metrics",
+    "Deployment/kube-state-metrics",
+}
+OBS_IMAGES = {
+    "prometheus": "quay.io/prometheus/prometheus",
+    "kube-state-metrics": "registry.k8s.io/kube-state-metrics/kube-state-metrics",
+}
+OBS_SCRAPE_TARGETS = {
+    "prometheus": "localhost:9090",
+    "sitepulse-server": "server.sitepulse.svc.cluster.local:3000",
+    "sitepulse-worker": "worker-metrics.sitepulse.svc.cluster.local:9464",
+    "kube-state-metrics": "kube-state-metrics.observability.svc.cluster.local:8080",
+}
+READ_ONLY_VERBS = {"get", "list", "watch"}
 
 WAVE = "argocd.argoproj.io/sync-wave"
 HOOK = "argocd.argoproj.io/hook"
@@ -45,6 +88,7 @@ EXPECTED_WAVES = {
     "Service/server": "2",
     "Deployment/server": "2",
     "Deployment/worker": "2",
+    "Service/worker-metrics": "2",
     "Service/client": "3",
     "Deployment/client": "3",
 }
@@ -67,21 +111,37 @@ def annotations(doc):
     return (doc.get("metadata") or {}).get("annotations") or {}
 
 
+def group_kind_set(entries):
+    return {(entry.get("group", ""), entry.get("kind")) for entry in entries or []}
+
+
+def no_finalizer(app):
+    return not any("resources-finalizer" in f for f in app["metadata"].get("finalizers") or [])
+
+
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
 
     argocd_docs = []
     for path in sorted(ARGOCD_DIR.glob("*.yaml")):
         argocd_docs.extend(load_all(path))
     rendered = load_all(sys.argv[1])
+    obs_rendered = load_all(sys.argv[2])
 
-    apps = [d for d in argocd_docs if d.get("kind") == "Application"]
-    projects = [d for d in argocd_docs if d.get("kind") == "AppProject"]
-    check(len(apps) == 1 and len(projects) == 1, "infra/argocd has exactly one Application and one AppProject")
-    if not apps or not projects:
+    apps = {d["metadata"]["name"]: d for d in argocd_docs if d.get("kind") == "Application"}
+    projects = {d["metadata"]["name"]: d for d in argocd_docs if d.get("kind") == "AppProject"}
+    other = sorted({d.get("kind") for d in argocd_docs} - {"Application", "AppProject"})
+    check(set(apps) == {APP_NAME, OBS_APP_NAME},
+          f"infra/argocd has exactly the Applications {APP_NAME} and {OBS_APP_NAME} (found: {', '.join(sorted(apps))})")
+    check(set(projects) == {APP_NAME, OBS_PROJECT_NAME},
+          f"infra/argocd has exactly the AppProjects {APP_NAME} and {OBS_PROJECT_NAME} (found: {', '.join(sorted(projects))})")
+    check(not other, "infra/argocd contains only Applications and AppProjects" + (f" (also: {', '.join(other)})" if other else ""))
+    if APP_NAME not in apps or APP_NAME not in projects:
         sys.exit(1)
-    app, project = apps[0], projects[0]
+    app, project = apps[APP_NAME], projects[APP_NAME]
+
+    print("\n# SitePulse application")
 
     # --- Application ---------------------------------------------------------------------
     spec = app.get("spec") or {}
@@ -143,6 +203,19 @@ def main():
     check(not any(a.startswith("helm.sh/hook") for a in annotations(job)),
           "migration Job is not a Helm hook (keeps plain Helm ordering unchanged)")
 
+    worker_service = (by_key.get("Service/worker-metrics") or {}).get("spec") or {}
+    worker_dep = (by_key.get("Deployment/worker") or {}).get("spec") or {}
+    worker_pod = (worker_dep.get("template") or {}).get("spec") or {}
+    worker_ports = {p.get("name"): p.get("containerPort") for p in ((worker_pod.get("containers") or [{}])[0]).get("ports") or []}
+    worker_env = {e.get("name"): e.get("value") for e in ((worker_pod.get("containers") or [{}])[0]).get("env") or []}
+    check(worker_service.get("type") == "ClusterIP" and not any("nodePort" in p for p in worker_service.get("ports") or []),
+          "Service/worker-metrics is ClusterIP only")
+    check(worker_service.get("selector") == (worker_dep.get("selector") or {}).get("matchLabels"),
+          "Service/worker-metrics selects exactly the worker Deployment's Pods")
+    check(worker_service.get("ports") == [{"name": "metrics", "port": 9464, "targetPort": "metrics"}]
+          and worker_ports.get("metrics") == 9464 and worker_env.get("WORKER_METRICS_PORT") == "9464",
+          "worker metrics port 9464 agrees in the Service, the container port and WORKER_METRICS_PORT")
+
     pvc_options = annotations(by_key.get("PersistentVolumeClaim/postgres-data") or {}).get(SYNC_OPTIONS, "")
     check({"Prune=false", "Delete=false"} <= set(pvc_options.split(",")),
           "PostgreSQL PVC has Prune=false and Delete=false")
@@ -156,11 +229,144 @@ def main():
         check(selector.get("app.kubernetes.io/instance") == helm.get("releaseName"),
               f"Deployment/{name} selector uses the Application release name")
 
+    check_observability(apps.get(OBS_APP_NAME), projects.get(OBS_PROJECT_NAME), obs_rendered)
+
     print()
     if failures:
         print(f"{len(failures)} check(s) failed.")
         sys.exit(1)
     print("All Argo CD policy checks passed.")
+
+
+def check_observability(app, project, rendered):
+    print("\n# Observability (Prometheus + kube-state-metrics)")
+
+    if app is None or project is None:
+        check(False, "the observability Application and AppProject exist")
+        return
+
+    # --- Application ---------------------------------------------------------------------
+    spec = app.get("spec") or {}
+    source = spec.get("source") or {}
+    helm = source.get("helm") or {}
+    sync = spec.get("syncPolicy") or {}
+    automated = sync.get("automated") or {}
+
+    check(app["metadata"].get("namespace") == "argocd", "observability Application lives in the argocd namespace")
+    check(spec.get("project") == OBS_PROJECT_NAME, f"observability Application uses its own AppProject {OBS_PROJECT_NAME}")
+    check(source.get("repoURL") == REPO_URL, f"observability Application source is {REPO_URL}")
+    check(source.get("targetRevision") == "main", "observability Application tracks the main branch")
+    check(source.get("path") == OBS_CHART_PATH, f"observability Application path is {OBS_CHART_PATH}")
+    check((ROOT / OBS_CHART_PATH / "Chart.yaml").is_file(), "the observability chart path exists in the repository")
+    check(not any(k in helm for k in ("parameters", "values", "valuesObject", "fileParameters", "valueFiles")),
+          "observability Application sets no Helm overrides (the chart's values.yaml is the configuration)")
+    check(spec.get("destination") == {"server": IN_CLUSTER, "namespace": OBS_NAMESPACE},
+          f"observability Application destination is {IN_CLUSTER}, namespace {OBS_NAMESPACE}")
+    check(automated.get("prune") is True and automated.get("selfHeal") is True,
+          "observability Application syncs automatically with prune and self-heal")
+    check("CreateNamespace=true" not in (sync.get("syncOptions") or []),
+          "observability Application does not create its namespace (manual prerequisite)")
+    check(no_finalizer(app), "observability Application has no cascading-delete finalizer")
+
+    # --- AppProject ----------------------------------------------------------------------
+    pspec = project.get("spec") or {}
+    namespaced = group_kind_set(pspec.get("namespaceResourceWhitelist"))
+    cluster = group_kind_set(pspec.get("clusterResourceWhitelist"))
+
+    check(pspec.get("sourceRepos") == [REPO_URL], "observability AppProject allows only this repository")
+    check(pspec.get("destinations") == [{"server": IN_CLUSTER, "namespace": OBS_NAMESPACE}],
+          f"observability AppProject allows only namespace {OBS_NAMESPACE} on the local cluster")
+    check(cluster == OBS_CLUSTER_KINDS and len(pspec.get("clusterResourceWhitelist")) == 2,
+          "observability AppProject allows exactly ClusterRole and ClusterRoleBinding as cluster-scoped kinds")
+    check(namespaced == OBS_NAMESPACED_KINDS,
+          "observability AppProject allows exactly ConfigMap, PersistentVolumeClaim, Service, ServiceAccount and Deployment")
+    check(not any("*" in (group or "") or "*" in (kind or "") or kind == "Secret" for group, kind in namespaced | cluster),
+          "observability AppProject has no wildcard and no Secret")
+    for field in ("namespaceResourceBlacklist", "clusterResourceBlacklist", "roles", "sourceNamespaces"):
+        check(field not in pspec, f"observability AppProject sets no {field}")
+
+    # --- Rendered chart ------------------------------------------------------------------
+    by_key = {f"{d['kind']}/{d['metadata']['name']}": d for d in rendered}
+    rendered_kinds = {(d["apiVersion"].split("/")[0] if "/" in d["apiVersion"] else "", d["kind"]) for d in rendered}
+
+    check(not any(d.get("kind") == "Secret" for d in rendered), "the observability chart renders no Secret")
+    check(set(by_key) == OBS_EXPECTED,
+          "the observability chart renders exactly Prometheus and kube-state-metrics: " + ", ".join(sorted(by_key)))
+    check(rendered_kinds <= OBS_NAMESPACED_KINDS | OBS_CLUSTER_KINDS,
+          "the observability AppProject allows every kind the chart renders")
+
+    for name in ("prometheus", "kube-state-metrics"):
+        service = (by_key.get(f"Service/{name}") or {}).get("spec") or {}
+        check(service.get("type") == "ClusterIP" and not any("nodePort" in p for p in service.get("ports") or []),
+              f"Service/{name} is ClusterIP only")
+
+    all_images = []
+    for doc in rendered:
+        pod = (((doc.get("spec") or {}).get("template") or {}).get("spec")) or {}
+        for container in (pod.get("containers") or []) + (pod.get("initContainers") or []):
+            all_images.append(container.get("image", ""))
+    for name, repository in OBS_IMAGES.items():
+        pod = (((by_key.get(f"Deployment/{name}") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+        images = [c.get("image", "") for c in pod.get("containers") or []]
+        tag = images[0].rsplit(":", 1)[1] if len(images) == 1 and ":" in images[0] else ""
+        check(len(images) == 1 and images[0].startswith(repository + ":") and tag.startswith("v")
+              and tag not in ("latest", "main", "master"),
+              f"Deployment/{name} runs the official image pinned to a release ({', '.join(images)})")
+    check(len(all_images) == 2, "no other containers run in the observability chart (" + ", ".join(all_images) + ")")
+
+    pvc = by_key.get("PersistentVolumeClaim/prometheus-data") or {}
+    pvc_options = set(annotations(pvc).get(SYNC_OPTIONS, "").split(","))
+    check({"Prune=false", "Delete=false"} <= pvc_options, "Prometheus PVC has Prune=false and Delete=false")
+
+    prom = (((by_key.get("Deployment/prometheus") or {}).get("spec") or {}).get("template") or {})
+    prom_pod = prom.get("spec") or {}
+    prom_args = ((prom_pod.get("containers") or [{}])[0]).get("args") or []
+    check("--storage.tsdb.retention.time=7d" in prom_args, "Prometheus keeps 7 days of data")
+    check(any(v.get("persistentVolumeClaim", {}).get("claimName") == "prometheus-data" for v in prom_pod.get("volumes") or []),
+          "Prometheus stores its data on the prometheus-data PVC")
+    check(prom_pod.get("automountServiceAccountToken") is False, "Prometheus does not mount a ServiceAccount token")
+    check("checksum/config" in ((prom.get("metadata") or {}).get("annotations") or {}),
+          "Prometheus Pod template has a config checksum (config changes roll the Pod)")
+
+    # Scrape configuration.
+    config = yaml.safe_load(((by_key.get("ConfigMap/prometheus-config") or {}).get("data") or {}).get("prometheus.yml") or "{}")
+    jobs = {}
+    for job in config.get("scrape_configs") or []:
+        targets = [t for sc in job.get("static_configs") or [] for t in sc.get("targets") or []]
+        jobs[job.get("job_name")] = (job.get("metrics_path", "/metrics"), targets)
+    check(set(jobs) == set(OBS_SCRAPE_TARGETS), "Prometheus has exactly the jobs " + ", ".join(sorted(OBS_SCRAPE_TARGETS)))
+    for job, target in OBS_SCRAPE_TARGETS.items():
+        check(jobs.get(job) == ("/metrics", [target]), f"job {job} scrapes {target}/metrics")
+    check(not any(":8080/api" in t or t.startswith("client.") for _, ts in jobs.values() for t in ts),
+          "no job scrapes the SitePulse server through the client's nginx")
+
+    # kube-state-metrics RBAC.
+    role = by_key.get("ClusterRole/sitepulse-kube-state-metrics") or {}
+    rules = role.get("rules") or []
+    granted = {(group, resource) for rule in rules for group in rule.get("apiGroups") or [] for resource in rule.get("resources") or []}
+    verbs = {verb for rule in rules for verb in rule.get("verbs") or []}
+    check(bool(rules) and verbs <= READ_ONLY_VERBS, f"kube-state-metrics ClusterRole is read-only (verbs: {', '.join(sorted(verbs))})")
+    check(not any(rule.get("nonResourceURLs") or rule.get("resourceNames") for rule in rules),
+          "kube-state-metrics ClusterRole has no nonResourceURLs or resourceNames rules")
+    check(not any("*" in group or "*" in resource for group, resource in granted), "kube-state-metrics ClusterRole has no wildcards")
+    check(not any(resource in ("secrets", "configmaps") for _, resource in granted),
+          "kube-state-metrics ClusterRole grants no Secret (or ConfigMap) access")
+
+    ksm_pod = (((by_key.get("Deployment/kube-state-metrics") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+    ksm_container = (ksm_pod.get("containers") or [{}])[0]
+    collectors = next((a.split("=", 1)[1].split(",") for a in ksm_container.get("args") or [] if a.startswith("--resources=")), [])
+    check(bool(collectors) and {resource for _, resource in granted} == set(collectors),
+          "kube-state-metrics ClusterRole covers exactly its enabled collectors (--resources=" + ",".join(collectors) + ")")
+    check(not any(a.startswith("--auth-filter") for a in ksm_container.get("args") or []),
+          "kube-state-metrics runs without --auth-filter (so it needs no tokenreviews/subjectaccessreviews)")
+    check(ksm_pod.get("serviceAccountName") == "kube-state-metrics", "kube-state-metrics runs as its dedicated ServiceAccount")
+    check(((ksm_pod.get("securityContext") or {}).get("runAsNonRoot")) is True, "kube-state-metrics runs as non-root")
+
+    binding = by_key.get("ClusterRoleBinding/sitepulse-kube-state-metrics") or {}
+    check((binding.get("roleRef") or {}) == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "sitepulse-kube-state-metrics"},
+          "kube-state-metrics ClusterRoleBinding references its own ClusterRole")
+    check(binding.get("subjects") == [{"kind": "ServiceAccount", "name": "kube-state-metrics", "namespace": OBS_NAMESPACE}],
+          "kube-state-metrics ClusterRoleBinding binds only the kube-state-metrics ServiceAccount in observability")
 
 
 if __name__ == "__main__":
