@@ -1,0 +1,102 @@
+# Values for the SitePulse observability chart (Prometheus + kube-state-metrics).
+#
+# Deployed by the Argo CD Application "sitepulse-observability" into the namespace
+# "observability" (created by hand first; see README.md). Everything is ClusterIP: nothing here
+# is reachable from the host except through `kubectl port-forward`.
+
+# ---------------------------------------------------------------------------------------------
+# What Prometheus scrapes in the SitePulse application namespace.
+# ---------------------------------------------------------------------------------------------
+sitepulse:
+  namespace: sitepulse
+  server:
+    # The API server's existing ClusterIP Service. Scraped directly, never through the client's
+    # nginx (which answers /api/metrics with 404 on purpose).
+    service: server
+    port: 3000
+  worker:
+    # The worker's internal metrics Service (infra/helm/sitepulse/templates/worker.yaml).
+    service: worker-metrics
+    port: 9464
+
+# ---------------------------------------------------------------------------------------------
+# Prometheus
+# ---------------------------------------------------------------------------------------------
+prometheus:
+  image:
+    # Official image published by the Prometheus project. v3.13 is the current LTS release line
+    # (supported until 2027-07-31): https://prometheus.io/docs/introduction/release-cycle/
+    repository: quay.io/prometheus/prometheus
+    tag: v3.13.7
+    pullPolicy: IfNotPresent
+  service:
+    name: prometheus
+    port: 9090
+  scrapeInterval: 15s
+  scrapeTimeout: 10s
+  evaluationInterval: 15s
+  # Keep at most 7 days of data. The size limit is a safety net so a full volume can never stop
+  # Prometheus: the oldest blocks are removed first when either limit is reached.
+  retention: 7d
+  retentionSize: 1536MB
+  persistence:
+    claimName: prometheus-data
+    size: 2Gi
+    # Empty: the cluster's default StorageClass ("standard" on Kind).
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  readinessProbe:
+    httpGet:
+      path: /-/ready
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  livenessProbe:
+    httpGet:
+      path: /-/healthy
+      port: http
+    initialDelaySeconds: 30
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+# ---------------------------------------------------------------------------------------------
+# kube-state-metrics
+# ---------------------------------------------------------------------------------------------
+kubeStateMetrics:
+  image:
+    # Official image: https://github.com/kubernetes/kube-state-metrics (latest release v2.21.0;
+    # the maintainers only support the latest release).
+    repository: registry.k8s.io/kube-state-metrics/kube-state-metrics
+    tag: v2.21.0
+    pullPolicy: IfNotPresent
+  service:
+    name: kube-state-metrics
+    port: 8080
+  # The only Kubernetes resources it watches (passed as --resources). The ClusterRole is generated
+  # from this list, so RBAC always matches exactly: list/watch on these and nothing else.
+  # "secrets" and "configmaps" are refused by the chart.
+  collectors:
+    - deployments
+    - jobs
+    - namespaces
+    - nodes
+    - persistentvolumeclaims
+    - pods
+    - replicasets
+    - services
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi

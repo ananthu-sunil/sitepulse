@@ -1,0 +1,110 @@
+{{- $p := .Values.prometheus -}}
+{{- $labels := dict "root" . "name" "prometheus" "version" $p.image.tag -}}
+# Prometheus: scrapes the four targets in prometheus-configmap.yaml and keeps the time series on a
+# PersistentVolumeClaim. It does not talk to the Kubernetes API (static targets only), so it gets
+# no ServiceAccount token.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $p.persistence.claimName }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+  annotations:
+    # Argo CD: never delete the metrics volume, neither when it disappears from Git (prune) nor
+    # when the Application is deleted with cascade. Delete it by hand to reset the data.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    # Plain Helm: keep the volume on helm uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with $p.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $p.persistence.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $p.service.name }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  # Internal only. Access from your machine: kubectl port-forward -n observability svc/prometheus 9090:9090
+  type: ClusterIP
+  selector:
+    {{- include "observability.selectorLabels" $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $p.service.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  replicas: 1
+  # The volume is ReadWriteOnce and the TSDB holds an exclusive lock: stop the old Pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "observability.selectorLabels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "observability.componentLabels" $labels | nindent 8 }}
+      annotations:
+        # A change to prometheus.yml changes this hash and so rolls the Pod.
+        checksum/config: {{ include (print $.Template.BasePath "/prometheus-configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # The image's "nobody" user. fsGroup makes the data volume writable for it.
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: {{ include "observability.image" $p.image }}
+          imagePullPolicy: {{ $p.image.pullPolicy }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time={{ $p.retention }}
+            - --storage.tsdb.retention.size={{ $p.retentionSize }}
+            - --web.listen-address=:{{ $p.service.port }}
+          ports:
+            - name: http
+              containerPort: {{ $p.service.port }}
+          readinessProbe:
+            {{- toYaml $p.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $p.livenessProbe | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $p.persistence.claimName }}
