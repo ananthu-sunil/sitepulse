@@ -2,7 +2,9 @@
 
 Argo CD keeps the SitePulse deployment on the local Kind cluster equal to what is in Git: the
 Helm chart `infra/helm/sitepulse` with `values-kind.yaml`, on the `main` branch of
-`https://github.com/ananthu-sunil/sitepulse.git`.
+`https://github.com/ananthu-sunil/sitepulse.git`. A second, separate Application deploys the
+metrics stack (Prometheus and kube-state-metrics) from `infra/helm/observability`; see
+[section 15](#15-observability-prometheus-and-kube-state-metrics).
 
 Everything here is local. No EKS, no AWS, no public endpoints. The Argo CD UI is reached only
 through `kubectl port-forward`.
@@ -42,6 +44,8 @@ Developer --git push--> GitHub (main)
 |---|---|
 | `00-appproject.yaml` | AppProject `sitepulse`: only this repository, only namespace `sitepulse` on the local cluster, no cluster-scoped resources, and only the kinds the chart renders (ConfigMap, Service, PersistentVolumeClaim, Deployment, Job). **No Secrets.** |
 | `10-application.yaml` | Application `sitepulse`: chart `infra/helm/sitepulse`, `targetRevision: main`, `valueFiles: [values-kind.yaml]`, release name `sitepulse`, automated sync with **prune** and **self-heal**, retry 3 times. |
+| `20-observability-appproject.yaml` | AppProject `sitepulse-observability`: same repository, only namespace `observability`, cluster-scoped kinds limited to **ClusterRole and ClusterRoleBinding**, namespaced kinds ConfigMap, PVC, Service, ServiceAccount, Deployment. **No Secrets, no Namespaces.** See section 15. |
+| `30-observability-application.yaml` | Application `sitepulse-observability`: chart `infra/helm/observability`, `targetRevision: main`, namespace `observability`, prune and self-heal, retry 3 times, no finalizer. |
 
 Argo CD renders the chart with `helm template`. It does not run `helm install`, so `helm list`
 shows nothing for an Argo CD-managed app, and **you must not run `helm upgrade` on it**.
@@ -170,8 +174,10 @@ See section 2 for what they allow. Apply both:
 kubectl apply -f infra/argocd/
 ```
 
-`kubectl apply` reads only the `.yaml` files, in name order, so the project is created before
-the Application. After that, change them only through Git.
+`kubectl apply` reads only the `.yaml` files, in name order, so each project is created before
+its Application. After that, change them only through Git. The directory also contains the
+observability Application: create its namespace first (section 15), or that Application stays
+in an error state until you do. The SitePulse Application is not affected either way.
 
 ## 7. Secret prerequisites
 
@@ -351,6 +357,9 @@ kubectl delete -f infra/argocd/10-application.yaml
 kubectl delete -f infra/argocd/00-appproject.yaml
 ```
 
+The same works for the observability Application (`30-...`, then `20-...`). Prometheus and
+kube-state-metrics keep running, and the Prometheus PVC is never deleted by Argo CD.
+
 Remove Argo CD itself (SitePulse in namespace `sitepulse` is not affected):
 
 ```powershell
@@ -361,25 +370,77 @@ kubectl delete namespace argocd
 Removing SitePulse and its data is a separate, deliberate step. See the
 [Helm README](../helm/sitepulse/README.md#teardown).
 
+## 15. Observability: Prometheus and kube-state-metrics
+
+A second Application, `sitepulse-observability`, deploys `infra/helm/observability` (Prometheus
+v3.13.7 and kube-state-metrics v2.21.0) into the namespace `observability`. What the chart does,
+the scrape targets, PromQL and troubleshooting are in
+[`infra/helm/observability/README.md`](../helm/observability/README.md).
+
+**Why a separate Application and AppProject.** kube-state-metrics needs a read-only ClusterRole and
+a ClusterRoleBinding (Nodes and Namespaces are cluster-scoped, and it reports Pods in every
+namespace). The `sitepulse` project deliberately allows **no** cluster-scoped kinds, and that stays
+unchanged. The new project `sitepulse-observability` allows exactly those two cluster-scoped kinds
+and nothing else: no Namespaces, no CRDs, no webhooks. Its namespaced kinds are limited to what the
+chart renders (ConfigMap, PVC, Service, ServiceAccount, Deployment), with no Secrets and no
+wildcards. A mistake in the observability chart can therefore never touch the SitePulse
+namespace, and vice versa.
+
+**Why the namespace is created by hand.** A Namespace is cluster-scoped, and allowing Argo CD to
+create it (`CreateNamespace=true` or a whitelisted Namespace kind) would widen the project for a
+one-time step. The same rule already applies to `sitepulse`.
+
+Bootstrap, once, after the change is merged to `main`:
+
+```powershell
+kubectl config current-context          # must print kind-sitepulse
+kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f infra/argocd/
+kubectl get application sitepulse sitepulse-observability -n argocd
+```
+
+`kubectl apply -f infra/argocd/` re-applies the two existing files unchanged and adds the two new
+ones. The `--dry-run=client -o yaml | kubectl apply` form makes namespace creation repeatable: it
+does nothing if the namespace already exists.
+
+The same merge also updates the `sitepulse` chart (new `worker-metrics` Service and the worker's
+`metrics` port), which the existing Application syncs by itself. Its Pods restart once because the
+chart version label changed. The Prometheus targets for the server and worker show `up == 0`
+until the images are rebuilt with the Milestone 1 metrics code; the steps are in the
+[observability README](../helm/observability/README.md#rebuild-the-sitepulse-images-first).
+
+Health: the first sync takes a few minutes while the two images are pulled. The Application is
+`Healthy` once Prometheus is ready and the PVC is bound.
+
 ## Validation in CI
 
 The `argocd` job in `.github/workflows/ci.yml` runs on every pull request, with no cluster and no
 credentials:
 
-- `helm template` with `values-kind.yaml` (as Argo CD renders it) and with the default values.
+- `helm template` with `values-kind.yaml` (as Argo CD renders it) and with the default values, and
+  of `infra/helm/observability`.
 - `kubeconform` v0.8.0, strict, against Kubernetes 1.36.4 schemas (pinned commit).
 - `kubeconform` against JSON schemas generated from the **Argo CD v3.6.6** Application and
   AppProject CRDs.
-- `scripts/tests/check-argocd.py`: the decisions a schema cannot check. Examples: the sync-wave
-  order, the migration hook and its delete policy, PVC `Prune=false,Delete=false`, the project
-  limits and no Secrets, `main` and `values-kind.yaml`, and the release name matching the
-  Deployment selectors.
+- `promtool check config` on the rendered `prometheus.yml`, with the same pinned Prometheus image
+  the chart deploys (`scripts/tests/extract-prometheus-config.py` enforces that they match).
+- `scripts/tests/check-argocd.py`: the decisions a schema cannot check, for **both** Applications and
+  AppProjects:
+  - SitePulse: the sync-wave order, the migration hook and its delete policy, PVC
+    `Prune=false,Delete=false`, the project limits (no cluster-scoped kinds) and no Secrets, `main`
+    and `values-kind.yaml`, the release name matching the Deployment selectors, and the
+    `worker-metrics` Service selecting exactly the worker Pods on port 9464.
+  - Observability: branch, path and namespace, the project's exact whitelists, the rendered resource
+    set (no other monitoring components), ClusterIP Services, pinned images, the protected
+    Prometheus PVC, 7-day retention, the four scrape jobs, and read-only KSM RBAC without Secrets,
+    bound only to its own ServiceAccount.
 
 Run the policy check locally:
 
 ```powershell
 helm template sitepulse infra/helm/sitepulse -n sitepulse -f infra/helm/sitepulse/values-kind.yaml | Out-File -Encoding utf8 $env:TEMP\render-kind.yaml
-python scripts/tests/check-argocd.py $env:TEMP\render-kind.yaml
+helm template sitepulse-observability infra/helm/observability -n observability | Out-File -Encoding utf8 $env:TEMP\render-observability.yaml
+python scripts/tests/check-argocd.py $env:TEMP\render-kind.yaml $env:TEMP\render-observability.yaml
 ```
 
 ## What was tested
@@ -402,3 +463,9 @@ Application pointed at a test branch instead of `main`:
 
 Not tested: the plain-manifest takeover (section 8), the UI through port-forward, and the
 Application tracking `main` itself (that only works after this branch is merged).
+
+**Observability (section 15)**, on another throwaway Kind cluster with Argo CD v3.6.6 and both
+Applications pointed at the feature branch: after creating the namespace and applying this
+directory, both Applications became Synced and Healthy with the restricted projects. All four
+Prometheus targets were `up`, kube-state-metrics logged no RBAC errors, and self-heal restored a
+manually scaled kube-state-metrics.

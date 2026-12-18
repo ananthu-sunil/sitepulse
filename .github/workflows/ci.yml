@@ -97,6 +97,7 @@ jobs:
     env:
       HELM_VERSION: v4.3.3
       CHART: infra/helm/sitepulse
+      OBS_CHART: infra/helm/observability
 
     steps:
       - name: Checkout repository
@@ -131,6 +132,14 @@ jobs:
           helm template sitepulse "$CHART" --namespace sitepulse -f "$CHART/values-kind.yaml" > "$RUNNER_TEMP/render-kind.yaml"
           grep '^kind:' "$RUNNER_TEMP/render-kind.yaml" | sort | uniq -c
 
+      - name: Lint (observability chart)
+        run: helm lint "$OBS_CHART" --strict
+
+      - name: Render (observability chart)
+        run: |
+          helm template sitepulse-observability "$OBS_CHART" --namespace observability > "$RUNNER_TEMP/render-observability.yaml"
+          grep '^kind:' "$RUNNER_TEMP/render-observability.yaml" | sort | uniq -c
+
   # Offline validation of the Argo CD GitOps configuration (infra/argocd) and of the Helm chart
   # as Argo CD renders it (helm template with values-kind.yaml). No Kubernetes cluster, no Argo
   # CD installation, no AWS credentials: everything is rendered and validated on the runner.
@@ -152,6 +161,10 @@ jobs:
       K8S_SCHEMA_COMMIT: 8f3a9bddccbbf525cf0ec3580f752659011e1fa8
       PYYAML_VERSION: 6.0.4
       CHART: infra/helm/sitepulse
+      OBS_CHART: infra/helm/observability
+      # Keep in step with prometheus.image in infra/helm/observability/values.yaml: the
+      # configuration is checked by the promtool of the release that will run it (enforced below).
+      PROMETHEUS_IMAGE: quay.io/prometheus/prometheus:v3.13.7
 
     steps:
       - name: Checkout repository
@@ -186,13 +199,23 @@ jobs:
         run: |
           helm template sitepulse "$CHART" --namespace sitepulse -f "$CHART/values-kind.yaml" > "$RUNNER_TEMP/render-kind.yaml"
           helm template sitepulse "$CHART" --namespace sitepulse > "$RUNNER_TEMP/render-default.yaml"
+          helm template sitepulse-observability "$OBS_CHART" --namespace observability > "$RUNNER_TEMP/render-observability.yaml"
 
       - name: Validate rendered manifests against the Kubernetes schemas
         run: |
           kubeconform -strict -summary \
             -kubernetes-version "$KUBERNETES_VERSION" \
             -schema-location "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${K8S_SCHEMA_COMMIT}/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \
-            "$RUNNER_TEMP/render-kind.yaml" "$RUNNER_TEMP/render-default.yaml"
+            "$RUNNER_TEMP/render-kind.yaml" "$RUNNER_TEMP/render-default.yaml" "$RUNNER_TEMP/render-observability.yaml"
+
+      # The rendered prometheus.yml (from the ConfigMap), checked by the promtool of the pinned
+      # Prometheus release. Fails if the chart deploys another image than the one checked here.
+      - name: Check the Prometheus configuration with promtool
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/extract-prometheus-config.py "$RUNNER_TEMP/render-observability.yaml" "$RUNNER_TEMP/prometheus.yml" "$PROMETHEUS_IMAGE"
+          docker run --rm -v "$RUNNER_TEMP/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" check config /etc/prometheus/prometheus.yml
 
       # JSON schemas generated from the CRDs of the pinned Argo CD release, with kubeconform's
       # own conversion script (same release as the binary).
@@ -214,5 +237,5 @@ jobs:
             -schema-location "$RUNNER_TEMP/argocd-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
             infra/argocd/
 
-      - name: Argo CD policy checks (sync waves, migration hook, PVC protection, project limits)
-        run: python3 scripts/tests/check-argocd.py "$RUNNER_TEMP/render-kind.yaml"
+      - name: Argo CD policy checks (both Applications and AppProjects, sync waves, PVCs, RBAC)
+        run: python3 scripts/tests/check-argocd.py "$RUNNER_TEMP/render-kind.yaml" "$RUNNER_TEMP/render-observability.yaml"

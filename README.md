@@ -612,7 +612,8 @@ how fast, and since when*, cheaply and continuously.
 
 Without them, SitePulse cannot answer basic operational questions: is the API getting slower? Is
 the worker still scanning, or did it hang? How many scans are failing? This milestone adds the
-metrics in the application only. Prometheus itself is added in a later milestone.
+metrics in the application. Prometheus, which collects them on the Kind cluster, is described in
+[Kubernetes Observability](#kubernetes-observability-prometheus-and-kube-state-metrics).
 
 ## How it works
 
@@ -740,8 +741,9 @@ and are useful to an attacker. They have no authentication and are not meant for
   The server's own `/metrics` on port 3000 is unchanged and reachable only from inside the Docker
   network, which is where Prometheus will scrape it. The worker's port 9464 is not published
   anywhere. `scripts/tests/check-nginx-metrics.sh` proves this in CI (see [Tests](#tests)).
-- **Kubernetes (Kind):** no Service, NodePort or Ingress points at 9464, and none was added. A later
-  milestone lets Prometheus scrape the Pods from inside the cluster.
+- **Kubernetes (Kind):** the worker's port is exposed only by the internal ClusterIP Service
+  `worker-metrics` (no NodePort, no Ingress), which Prometheus scrapes from inside the cluster. The
+  server is scraped through its existing ClusterIP Service `server`, never through Nginx.
 
 The endpoints contain only numbers and the bounded labels above: no URLs, target IDs,
 configuration or credentials (tested).
@@ -791,6 +793,9 @@ $m = (Invoke-WebRequest http://localhost:9464/metrics -UseBasicParsing).Content 
 $m | Select-String '^sitepulse_scans_total|^sitepulse_worker_'
 ```
 
+On the Kind cluster, Prometheus scrapes both endpoints continuously; see
+[Kubernetes Observability](#kubernetes-observability-prometheus-and-kube-state-metrics).
+
 ## Tests
 
 `npm test` runs them with the rest of the suite. The server tests need the test database, as before.
@@ -823,6 +828,37 @@ $m | Select-String '^sitepulse_scans_total|^sitepulse_worker_'
   - runs `nginx -t`.
 
   Locally: `bash scripts/tests/check-nginx-metrics.sh sitepulse-server:metrics sitepulse-client:metrics`.
+
+---
+
+# Kubernetes Observability (Prometheus and kube-state-metrics)
+
+On the local Kind cluster, a second Argo CD Application, `sitepulse-observability`, deploys
+`infra/helm/observability` into the namespace `observability`:
+
+- **Prometheus** (v3.13.7, LTS) scrapes the SitePulse server (`server.sitepulse.svc:3000`), the
+  worker (`worker-metrics.sitepulse.svc:9464`), kube-state-metrics and itself every 15 seconds. It
+  keeps 7 days of data on a 2Gi PersistentVolumeClaim that Argo CD may never prune or delete.
+- **kube-state-metrics** (v2.21.0) turns the state of Kubernetes objects into metrics: Pod phases,
+  restarts, desired vs. available replicas, nodes. It does not measure CPU or memory. It reads the
+  API with a dedicated ServiceAccount and a read-only ClusterRole (`list`/`watch` on eight resource
+  types, **no Secrets**).
+
+```text
+Argo CD -- sitepulse ---------------> namespace sitepulse:      server :3000, worker-metrics :9464
+        `- sitepulse-observability -> namespace observability:  prometheus :9090 -- scrapes --+
+                                                                kube-state-metrics :8080 <----+
+```
+
+Everything is ClusterIP. Open the UI with
+`kubectl port-forward -n observability svc/prometheus 9090:9090` and <http://localhost:9090>.
+The separate AppProject `sitepulse-observability` is the only one that may create cluster-scoped
+resources, and only ClusterRoles and ClusterRoleBindings. The `sitepulse` project still allows none.
+The namespace is created by hand before the first sync.
+
+Details, setup, PromQL and troubleshooting: [`infra/helm/observability/README.md`](infra/helm/observability/README.md).
+Argo CD side: [`infra/argocd/README.md`](infra/argocd/README.md#15-observability-prometheus-and-kube-state-metrics).
+Grafana, Alertmanager and alert rules are not part of this yet.
 
 ---
 
@@ -1472,6 +1508,8 @@ The core monitoring backend is operational.
 - [x] Explicit migration service
 - [x] Container-to-container database networking
 - [x] End-to-end containerized monitoring verification
+- [x] Prometheus application metrics (API server and worker)
+- [x] Prometheus and kube-state-metrics on Kind, managed by Argo CD
 
 ### In Progress / Future
 
@@ -1482,7 +1520,7 @@ The core monitoring backend is operational.
 - [ ] Container security hardening
 - [ ] CI/CD automation
 - [ ] Production deployment
-- [ ] Monitoring and observability infrastructure
+- [ ] Dashboards (Grafana) and alerting (Alertmanager, alert rules)
 
 ---
 

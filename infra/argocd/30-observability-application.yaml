@@ -1,0 +1,46 @@
+# Argo CD Application: deploys infra/helm/observability (Prometheus + kube-state-metrics) from the
+# main branch to the namespace "observability" on the local Kind cluster.
+#
+# Prerequisite (README.md): the namespace exists. Create it first, then apply this directory:
+#
+#   kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f infra/argocd/
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sitepulse-observability
+  namespace: argocd
+  # No "resources-finalizer.argocd.argoproj.io" finalizer on purpose: deleting this Application
+  # leaves Prometheus and kube-state-metrics running instead of deleting them. The Prometheus
+  # data volume also has Delete=false, so even a cascading delete keeps it.
+spec:
+  project: sitepulse-observability
+
+  source:
+    repoURL: https://github.com/ananthu-sunil/sitepulse.git
+    targetRevision: main
+    path: infra/helm/observability
+    helm:
+      releaseName: sitepulse-observability
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: observability
+
+  syncPolicy:
+    automated:
+      # Delete resources removed from Git. The Prometheus PVC is excluded with Prune=false.
+      prune: true
+      # Undo manual changes to tracked resources.
+      selfHeal: true
+    syncOptions:
+      # Prune only after the rest of the sync has been applied and is healthy.
+      - PruneLast=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m
+
+  revisionHistoryLimit: 10

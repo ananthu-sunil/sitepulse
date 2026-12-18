@@ -1,0 +1,130 @@
+{{- $k := .Values.kubeStateMetrics -}}
+{{- $labels := dict "root" . "name" "kube-state-metrics" "version" $k.image.tag -}}
+{{- $groupsByCollector := include "observability.ksmCollectorGroups" . | fromYaml -}}
+{{- /* Group the enabled collectors by API group, refusing anything outside the allow-list. */ -}}
+{{- $rules := dict -}}
+{{- range $collector := $k.collectors -}}
+{{- if not (hasKey $groupsByCollector $collector) -}}
+{{- fail (printf "kubeStateMetrics.collectors: %q is not allowed (allowed: %s)" $collector (keys $groupsByCollector | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- $group := get $groupsByCollector $collector -}}
+{{- $_ := set $rules $group (append (get $rules $group | default list) $collector) -}}
+{{- end -}}
+# kube-state-metrics: reads Kubernetes objects through the API and reports their state as metrics
+# (desired vs available replicas, Pod phases, restarts, ...). It does NOT measure CPU or memory.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-state-metrics
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+---
+# Cluster-wide because Nodes and Namespaces are cluster-scoped and the Pods/Deployments it reports
+# live in every namespace. Read-only: list and watch (all kube-state-metrics uses), only on the
+# collectors enabled in values.yaml. No Secrets, no ConfigMaps, no create/update/patch/delete.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sitepulse-kube-state-metrics
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+rules:
+  {{- range $group := keys $rules | sortAlpha }}
+  - apiGroups: [{{ if eq $group "core" }}""{{ else }}{{ $group | quote }}{{ end }}]
+    resources:
+      {{- range get $rules $group | sortAlpha }}
+      - {{ . }}
+      {{- end }}
+    verbs: ["list", "watch"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sitepulse-kube-state-metrics
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sitepulse-kube-state-metrics
+subjects:
+  - kind: ServiceAccount
+    name: kube-state-metrics
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $k.service.name }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  # Internal only: scraped by Prometheus.
+  type: ClusterIP
+  selector:
+    {{- include "observability.selectorLabels" $labels | nindent 4 }}
+  ports:
+    - name: http-metrics
+      port: {{ $k.service.port }}
+      targetPort: http-metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "observability.selectorLabels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "observability.componentLabels" $labels | nindent 8 }}
+    spec:
+      serviceAccountName: kube-state-metrics
+      # Needs its token: it reads objects from the Kubernetes API.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kube-state-metrics
+          image: {{ include "observability.image" $k.image }}
+          imagePullPolicy: {{ $k.image.pullPolicy }}
+          args:
+            - --port={{ $k.service.port }}
+            - --telemetry-port=8081
+            - --resources={{ $k.collectors | sortAlpha | join "," }}
+          ports:
+            - name: http-metrics
+              containerPort: {{ $k.service.port }}
+            # kube-state-metrics' own health and self-metrics; not exposed by the Service.
+            - name: telemetry
+              containerPort: 8081
+          # Same probes as the upstream example manifests for this release.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http-metrics
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: telemetry
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $k.resources | nindent 12 }}

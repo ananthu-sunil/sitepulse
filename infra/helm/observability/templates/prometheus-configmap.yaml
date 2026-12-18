@@ -1,0 +1,44 @@
+{{- $p := .Values.prometheus -}}
+{{- $s := .Values.sitepulse -}}
+{{- $k := .Values.kubeStateMetrics -}}
+# prometheus.yml. Static targets on purpose: every target is a ClusterIP Service with a fixed DNS
+# name, so Prometheus needs no Kubernetes API access (no service discovery, no RBAC).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  labels:
+    {{- include "observability.componentLabels" (dict "root" . "name" "prometheus" "version" $p.image.tag) | nindent 4 }}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: {{ $p.scrapeInterval }}
+      scrape_timeout: {{ $p.scrapeTimeout }}
+      evaluation_interval: {{ $p.evaluationInterval }}
+
+    scrape_configs:
+      # Prometheus' own metrics (TSDB size, scrape durations, ...).
+      - job_name: prometheus
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["localhost:{{ $p.service.port }}"]
+
+      # SitePulse API server: its ClusterIP Service, never the client's nginx.
+      - job_name: sitepulse-server
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["{{ $s.server.service }}.{{ $s.namespace }}.svc.cluster.local:{{ $s.server.port }}"]
+
+      # SitePulse worker: its internal metrics Service.
+      - job_name: sitepulse-worker
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["{{ $s.worker.service }}.{{ $s.namespace }}.svc.cluster.local:{{ $s.worker.port }}"]
+
+      # Kubernetes object state (pods, deployments, nodes, ...). honor_labels keeps the
+      # namespace/pod labels of the objects it reports instead of prefixing them with exported_.
+      - job_name: kube-state-metrics
+        metrics_path: /metrics
+        honor_labels: true
+        static_configs:
+          - targets: ["{{ $k.service.name }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $k.service.port }}"]
