@@ -1,0 +1,43 @@
+# Argo CD project for SitePulse observability (Prometheus + kube-state-metrics) on the local Kind
+# cluster. Separate from the "sitepulse" project so that project keeps its empty
+# clusterResourceWhitelist.
+#
+# It allows exactly:
+#   - one source: this GitHub repository (public, so no repository credentials are needed);
+#   - one destination: the namespace "observability" on the cluster Argo CD runs in;
+#   - two cluster-scoped kinds, ClusterRole and ClusterRoleBinding, which kube-state-metrics
+#     needs for its read-only, cluster-wide view. No Namespace (created by hand, see README.md),
+#     no CRDs, no other cluster-scoped kinds;
+#   - only the namespaced kinds infra/helm/observability renders. No Secrets.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: sitepulse-observability
+  namespace: argocd
+spec:
+  description: SitePulse observability (Prometheus, kube-state-metrics) on the local Kind cluster.
+
+  sourceRepos:
+    - https://github.com/ananthu-sunil/sitepulse.git
+
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: observability
+
+  clusterResourceWhitelist:
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: PersistentVolumeClaim
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ServiceAccount
+    - group: apps
+      kind: Deployment
