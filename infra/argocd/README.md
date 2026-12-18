@@ -3,7 +3,7 @@
 Argo CD keeps the SitePulse deployment on the local Kind cluster equal to what is in Git: the
 Helm chart `infra/helm/sitepulse` with `values-kind.yaml`, on the `main` branch of
 `https://github.com/ananthu-sunil/sitepulse.git`. A second, separate Application deploys the
-metrics stack (Prometheus and kube-state-metrics) from `infra/helm/observability`; see
+metrics stack (Prometheus, kube-state-metrics and Grafana) from `infra/helm/observability`; see
 [section 15](#15-observability-prometheus-and-kube-state-metrics).
 
 Everything here is local. No EKS, no AWS, no public endpoints. The Argo CD UI is reached only
@@ -370,10 +370,10 @@ kubectl delete namespace argocd
 Removing SitePulse and its data is a separate, deliberate step. See the
 [Helm README](../helm/sitepulse/README.md#teardown).
 
-## 15. Observability: Prometheus and kube-state-metrics
+## 15. Observability: Prometheus, kube-state-metrics and Grafana
 
 A second Application, `sitepulse-observability`, deploys `infra/helm/observability` (Prometheus
-v3.13.7 and kube-state-metrics v2.21.0) into the namespace `observability`. What the chart does,
+v3.13.7, kube-state-metrics v2.21.0 and Grafana 13.4.0) into the namespace `observability`. What the chart does,
 the scrape targets, PromQL and troubleshooting are in
 [`infra/helm/observability/README.md`](../helm/observability/README.md).
 
@@ -395,9 +395,18 @@ Bootstrap, once, after the change is merged to `main`:
 ```powershell
 kubectl config current-context          # must print kind-sitepulse
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
+# Grafana's admin Secret (never in Git). Commands with a random password, PowerShell and Bash:
+# infra/helm/observability/README.md, "Grafana admin Secret".
 kubectl apply -f infra/argocd/
 kubectl get application sitepulse sitepulse-observability -n argocd
 ```
+
+**Grafana needs no project change.** It is a Deployment, a Service, a PVC and three ConfigMaps:
+kinds the `sitepulse-observability` project already allows. It has no ServiceAccount, no RBAC and no
+Secret of its own; it reads the hand-made `grafana-admin` Secret by reference, which Argo CD does
+not manage. The same Application syncs it, with the same prune and self-heal. The Grafana PVC is
+protected like the Prometheus PVC. Grafana's first start can take over 10 minutes (database
+migrations), and the Application shows `Progressing` until then.
 
 `kubectl apply -f infra/argocd/` re-applies the two existing files unchanged and adds the two new
 ones. The `--dry-run=client -o yaml | kubectl apply` form makes namespace creation repeatable: it
@@ -434,12 +443,19 @@ credentials:
     set (no other monitoring components), ClusterIP Services, pinned images, the protected
     Prometheus PVC, 7-day retention, the four scrape jobs, and read-only KSM RBAC without Secrets,
     bound only to its own ServiceAccount.
+  - Grafana: protected PVC, no token, non-root 472, the admin password only from `grafana-admin`,
+    no anonymous access, one default read-only datasource with uid `sitepulse-prometheus`, a file
+    provider the UI cannot change, and the rendered dashboards identical to the files in Git.
+- `scripts/tests/check-grafana-dashboard.py`: dashboard JSON, datasource uids, only real metric
+  names, and every query parsed by the pinned Prometheus image.
 
 Run the policy check locally:
 
 ```powershell
 helm template sitepulse infra/helm/sitepulse -n sitepulse -f infra/helm/sitepulse/values-kind.yaml | Out-File -Encoding utf8 $env:TEMP\render-kind.yaml
-helm template sitepulse-observability infra/helm/observability -n observability | Out-File -Encoding utf8 $env:TEMP\render-observability.yaml
+# cmd redirect, not a PowerShell pipe: Windows PowerShell re-encodes native output and would corrupt
+# the dashboard's UTF-8 title, which the byte-for-byte dashboard check then reports.
+cmd /c "helm template sitepulse-observability infra/helm/observability -n observability > %TEMP%\render-observability.yaml"
 python scripts/tests/check-argocd.py $env:TEMP\render-kind.yaml $env:TEMP\render-observability.yaml
 ```
 

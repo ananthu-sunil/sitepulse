@@ -219,6 +219,21 @@ jobs:
 
       # JSON schemas generated from the CRDs of the pinned Argo CD release, with kubeconform's
       # own conversion script (same release as the binary).
+      # Grafana dashboards in Git: valid JSON, provisioned datasource uid on every query, only
+      # metrics that SitePulse and kube-state-metrics really export, and every query parsed by
+      # a real Prometheus (the pinned image, with no targets: only syntax is checked, not data).
+      - name: Check the Grafana dashboards
+        run: |
+          set -euo pipefail
+          docker run -d --name promql-check -p 127.0.0.1:9090:9090 "$PROMETHEUS_IMAGE" >/dev/null
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:9090/-/ready >/dev/null 2>&1 && break
+            sleep 1
+          done
+          status=0
+          python3 scripts/tests/check-grafana-dashboard.py --prometheus-url http://127.0.0.1:9090 || status=$?
+          docker rm -f promql-check >/dev/null
+          exit "$status"
       - name: Generate Argo CD CRD schemas
         run: |
           set -euo pipefail
@@ -237,5 +252,5 @@ jobs:
             -schema-location "$RUNNER_TEMP/argocd-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
             infra/argocd/
 
-      - name: Argo CD policy checks (both Applications and AppProjects, sync waves, PVCs, RBAC)
+      - name: Argo CD policy checks (both Applications and AppProjects, sync waves, PVCs, RBAC, Grafana)
         run: python3 scripts/tests/check-argocd.py "$RUNNER_TEMP/render-kind.yaml" "$RUNNER_TEMP/render-observability.yaml"

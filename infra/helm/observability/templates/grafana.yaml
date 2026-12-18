@@ -1,0 +1,152 @@
+{{- $g := .Values.grafana -}}
+{{- $labels := dict "root" . "name" "grafana" "version" $g.image.tag -}}
+# Grafana: dashboards on top of Prometheus. The datasource and the dashboards are provisioned from
+# the ConfigMaps in grafana-provisioning.yaml (files in Git), never created by hand in the UI.
+# The admin password comes from the hand-made Secret grafana-admin (not managed by this chart).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $g.persistence.claimName }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+  annotations:
+    # Argo CD: never delete Grafana's database (users, preferences), neither on prune nor when the
+    # Application is deleted with cascade. Same protection as prometheus-data.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    # Plain Helm: keep the volume on helm uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with $g.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $g.persistence.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $g.service.name }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  # Internal only. Access from your machine: kubectl port-forward -n observability svc/grafana 3000:3000
+  type: ClusterIP
+  selector:
+    {{- include "observability.selectorLabels" $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $g.service.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  replicas: 1
+  # ReadWriteOnce volume holding Grafana's SQLite database: stop the old Pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "observability.selectorLabels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "observability.componentLabels" $labels | nindent 8 }}
+      annotations:
+        # A change to the datasource, provider or dashboard JSON rolls the Pod, so Git is applied.
+        checksum/provisioning: {{ include (print $.Template.BasePath "/grafana-provisioning.yaml") . | sha256sum }}
+    spec:
+      # Grafana never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        # The image's "grafana" user. fsGroup makes the data volume writable for it.
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: grafana
+          image: {{ include "observability.image" $g.image }}
+          imagePullPolicy: {{ $g.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $g.service.port }}
+          env:
+            - name: GF_SERVER_HTTP_PORT
+              value: {{ $g.service.port | quote }}
+            - name: GF_SECURITY_ADMIN_USER
+              value: {{ $g.admin.user | quote }}
+            # Read from the hand-made Secret. Grafana applies it when it creates its database
+            # (first start); see README.md for changing it later.
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "grafana.admin.existingSecret is required" $g.admin.existingSecret }}
+                  key: {{ $g.admin.passwordKey }}
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            # Offline, local cluster: no phoning home, no update checks.
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES
+              value: "false"
+            - name: GF_NEWS_NEWS_FEED_ENABLED
+              value: "false"
+            # Log to stdout only, so the root filesystem can stay read-only.
+            - name: GF_LOG_MODE
+              value: console
+          startupProbe:
+            {{- toYaml $g.startupProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml $g.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $g.livenessProbe | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $g.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/grafana
+            - name: tmp
+              mountPath: /tmp
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+              readOnly: true
+            - name: dashboard-providers
+              mountPath: /etc/grafana/provisioning/dashboards
+              readOnly: true
+            - name: dashboards
+              mountPath: /etc/grafana/dashboards/sitepulse
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $g.persistence.claimName }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: dashboard-providers
+          configMap:
+            name: grafana-dashboard-providers
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards

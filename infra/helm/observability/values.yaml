@@ -100,3 +100,62 @@ kubeStateMetrics:
     limits:
       cpu: 200m
       memory: 256Mi
+
+# ---------------------------------------------------------------------------------------------
+# Grafana
+# ---------------------------------------------------------------------------------------------
+grafana:
+  image:
+    # Official image (Grafana OSS): https://github.com/grafana/grafana/releases (v13.4.0).
+    repository: grafana/grafana
+    tag: "13.4.0"
+    pullPolicy: IfNotPresent
+  service:
+    name: grafana
+    port: 3000
+  admin:
+    user: admin
+    # Created by hand before the first sync (README.md, "Grafana admin Secret"). Never in Git:
+    # the AppProject does not even allow Argo CD to manage Secrets.
+    existingSecret: grafana-admin
+    passwordKey: admin-password
+  datasource:
+    # Stable UID referenced by every panel in dashboards/*.json.
+    uid: sitepulse-prometheus
+  persistence:
+    claimName: grafana-data
+    size: 1Gi
+    # Empty: the cluster's default StorageClass ("standard" on Kind).
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  # The very first start creates Grafana's database: ~770 SQLite migrations, which took 11.5 min on
+  # a Docker Desktop/WSL2 disk in testing (later starts: ~20 s). The startup probe allows up to
+  # 20 min before liveness is checked, so a slow first start is not killed half-way.
+  startupProbe:
+    httpGet:
+      path: /api/health
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 120
+  readinessProbe:
+    httpGet:
+      path: /api/health
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  livenessProbe:
+    httpGet:
+      path: /api/health
+      port: http
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 6

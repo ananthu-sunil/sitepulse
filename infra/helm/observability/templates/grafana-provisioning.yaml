@@ -1,0 +1,61 @@
+{{- $g := .Values.grafana -}}
+{{- $labels := dict "root" . "name" "grafana" "version" $g.image.tag -}}
+# Grafana's native file provisioning (https://grafana.com/docs/grafana/latest/administration/provisioning/).
+# Everything Grafana shows comes from these three ConfigMaps, which come from Git.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        # Fixed UID: the dashboard JSON refers to it, so the link never depends on a generated ID.
+        uid: {{ $g.datasource.uid }}
+        access: proxy
+        url: {{ printf "http://%s.%s.svc.cluster.local:%v" .Values.prometheus.service.name .Release.Namespace .Values.prometheus.service.port }}
+        isDefault: true
+        editable: false
+        jsonData:
+          # Prometheus' scrape interval: the smallest useful step for $__rate_interval.
+          timeInterval: {{ .Values.prometheus.scrapeInterval }}
+          httpMethod: POST
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-providers
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: sitepulse
+        orgId: 1
+        folder: SitePulse
+        type: file
+        # Git is the source of truth: dashboards cannot be deleted or saved from the UI.
+        disableDeletion: true
+        allowUiUpdates: false
+        editable: false
+        updateIntervalSeconds: 30
+        options:
+          path: /etc/grafana/dashboards/sitepulse
+          foldersFromFilesStructure: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+data:
+  {{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+  {{ base $path }}: |-
+    {{- $.Files.Get $path | nindent 4 }}
+  {{- end }}
