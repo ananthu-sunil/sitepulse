@@ -40,7 +40,7 @@ infra/helm/sitepulse/
     ├── postgres.yaml           PVC postgres-data, Service postgres, Deployment postgres
     ├── migration-job.yaml      Job sitepulse-migrate-<revision>
     ├── server.yaml             Service server (ClusterIP), Deployment server
-    ├── worker.yaml             Deployment worker
+    ├── worker.yaml             Deployment worker, Service worker-metrics (ClusterIP :9464, scraped by Prometheus)
     ├── client.yaml             Service client (NodePort), Deployment client
     └── NOTES.txt               printed after install/upgrade
 ```
@@ -258,6 +258,7 @@ All defaults are in `values.yaml` with comments. The most important ones:
 | `*.image.tag` | `latest` | `kind` | Image tag. |
 | `*.image.pullPolicy` | `IfNotPresent` | `Never` | `Never`: use only images loaded with `kind load`; never pull from a registry. |
 | `server.replicas`, `worker.replicas`, `client.replicas` | `1` | | Pod count. |
+| `worker.metrics.port` / `worker.metrics.service.name` / `.port` | `9464` / `worker-metrics` / `9464` | | Worker metrics port (also passed as `WORKER_METRICS_PORT`) and its internal ClusterIP Service. |
 | `*.resources` | see file | | CPU and memory requests and limits (same as the plain manifests). |
 | `server.readinessProbe` / `livenessProbe` | `GET /ready` / `GET /health` | | Full probe objects, replaced as a whole. |
 | `client.readinessProbe` / `livenessProbe` | `GET /` | | |
