@@ -1,0 +1,13 @@
+{{- $a := .Values.alertmanager -}}
+# alertmanager.yml from alertmanager/alertmanager.yml in the chart, unchanged. It holds routing,
+# grouping, inhibition and receivers, but no credential: the Slack webhook URL stays in the
+# hand-made Secret {{ $a.slack.existingSecret }} and is read through api_url_file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  labels:
+    {{- include "observability.componentLabels" (dict "root" . "name" "alertmanager" "version" $a.image.tag) | nindent 4 }}
+data:
+  alertmanager.yml: |-
+    {{- .Files.Get "alertmanager/alertmanager.yml" | required "alertmanager/alertmanager.yml is missing from the chart" | nindent 4 }}

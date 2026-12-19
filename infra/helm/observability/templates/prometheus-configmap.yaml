@@ -1,8 +1,10 @@
 {{- $p := .Values.prometheus -}}
 {{- $s := .Values.sitepulse -}}
 {{- $k := .Values.kubeStateMetrics -}}
-# prometheus.yml. Static targets on purpose: every target is a ClusterIP Service with a fixed DNS
-# name, so Prometheus needs no Kubernetes API access (no service discovery, no RBAC).
+{{- $a := .Values.alertmanager -}}
+# prometheus.yml. Static targets and a static Alertmanager address on purpose: each is a ClusterIP
+# Service with a fixed DNS name, so Prometheus needs no Kubernetes API access (no service
+# discovery, no RBAC).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,6 +17,16 @@ data:
       scrape_interval: {{ $p.scrapeInterval }}
       scrape_timeout: {{ $p.scrapeTimeout }}
       evaluation_interval: {{ $p.evaluationInterval }}
+
+    # Native rule files from the prometheus-rules ConfigMap (rules/*.yml in the chart).
+    rule_files:
+      - {{ $p.rulesPath }}/*.yml
+
+    # Firing alerts go to Alertmanager, which groups, routes and sends them to Slack.
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["{{ $a.service.name }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $a.service.port }}"]
 
     scrape_configs:
       # Prometheus' own metrics (TSDB size, scrape durations, ...).
@@ -42,3 +54,10 @@ data:
         honor_labels: true
         static_configs:
           - targets: ["{{ $k.service.name }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $k.service.port }}"]
+
+      # Alertmanager's own metrics (alertmanager_notifications_failed_total, ...): shows whether
+      # Slack deliveries fail, and makes a down Alertmanager visible as PrometheusTargetMissing.
+      - job_name: alertmanager
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["{{ $a.service.name }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $a.service.port }}"]

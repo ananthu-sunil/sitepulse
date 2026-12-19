@@ -1,4 +1,5 @@
-# Values for the SitePulse observability chart (Prometheus + kube-state-metrics).
+# Values for the SitePulse observability chart (Prometheus, kube-state-metrics, Grafana and
+# Alertmanager).
 #
 # Deployed by the Argo CD Application "sitepulse-observability" into the namespace
 # "observability" (created by hand first; see README.md). Everything is ClusterIP: nothing here
@@ -39,6 +40,10 @@ prometheus:
   # Prometheus: the oldest blocks are removed first when either limit is reached.
   retention: 7d
   retentionSize: 1536MB
+  # Used in the "source" links of alerts (Slack messages); reachable through kubectl port-forward.
+  externalUrl: http://localhost:9090
+  # Where the prometheus-rules ConfigMap (rules/*.yml of the chart) is mounted.
+  rulesPath: /etc/prometheus-rules
   persistence:
     claimName: prometheus-data
     size: 2Gi
@@ -156,6 +161,57 @@ grafana:
     httpGet:
       path: /api/health
       port: http
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+# ---------------------------------------------------------------------------------------------
+# Alertmanager
+# ---------------------------------------------------------------------------------------------
+alertmanager:
+  image:
+    # Official image published by the Prometheus project: https://github.com/prometheus/alertmanager/releases
+    # (v0.35.1, latest stable release).
+    repository: quay.io/prometheus/alertmanager
+    tag: v0.35.1
+    pullPolicy: IfNotPresent
+  service:
+    name: alertmanager
+    port: 9093
+  # Used in the links of Slack messages; reachable through kubectl port-forward.
+  externalUrl: http://localhost:9093
+  slack:
+    # Created by hand before the first sync (README.md, "Slack webhook Secret"). Never in Git:
+    # the AppProject does not allow Argo CD to manage Secrets, and the chart renders none.
+    # The webhook URL itself is never a Helm value.
+    existingSecret: alertmanager-slack
+    webhookUrlKey: webhook-url
+  # Silences and the notification log. Kept for 5 days (the Alertmanager default).
+  retention: 120h
+  # emptyDir, not a PVC: losing silences on a new Pod is acceptable for this single-replica local
+  # setup (README.md, "Alertmanager storage").
+  storage:
+    sizeLimit: 64Mi
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+  readinessProbe:
+    httpGet:
+      path: /-/ready
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  livenessProbe:
+    httpGet:
+      path: /-/healthy
+      port: http
+    initialDelaySeconds: 10
     periodSeconds: 15
     timeoutSeconds: 5
     failureThreshold: 6

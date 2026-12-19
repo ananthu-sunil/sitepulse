@@ -3,8 +3,8 @@
 Argo CD keeps the SitePulse deployment on the local Kind cluster equal to what is in Git: the
 Helm chart `infra/helm/sitepulse` with `values-kind.yaml`, on the `main` branch of
 `https://github.com/ananthu-sunil/sitepulse.git`. A second, separate Application deploys the
-metrics stack (Prometheus, kube-state-metrics and Grafana) from `infra/helm/observability`; see
-[section 15](#15-observability-prometheus-and-kube-state-metrics).
+metrics and alerting stack (Prometheus, kube-state-metrics, Grafana and Alertmanager) from
+`infra/helm/observability`; see [section 15](#15-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 
 Everything here is local. No EKS, no AWS, no public endpoints. The Argo CD UI is reached only
 through `kubectl port-forward`.
@@ -370,10 +370,11 @@ kubectl delete namespace argocd
 Removing SitePulse and its data is a separate, deliberate step. See the
 [Helm README](../helm/sitepulse/README.md#teardown).
 
-## 15. Observability: Prometheus, kube-state-metrics and Grafana
+## 15. Observability: Prometheus, kube-state-metrics, Grafana and Alertmanager
 
 A second Application, `sitepulse-observability`, deploys `infra/helm/observability` (Prometheus
-v3.13.7, kube-state-metrics v2.21.0 and Grafana 13.4.0) into the namespace `observability`. What the chart does,
+v3.13.7 with alert rules, kube-state-metrics v2.21.0, Grafana 13.4.0 and Alertmanager v0.35.1) into
+the namespace `observability`. What the chart does,
 the scrape targets, PromQL and troubleshooting are in
 [`infra/helm/observability/README.md`](../helm/observability/README.md).
 
@@ -395,8 +396,8 @@ Bootstrap, once, after the change is merged to `main`:
 ```powershell
 kubectl config current-context          # must print kind-sitepulse
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
-# Grafana's admin Secret (never in Git). Commands with a random password, PowerShell and Bash:
-# infra/helm/observability/README.md, "Grafana admin Secret".
+# Grafana's admin Secret and the Slack webhook Secret (never in Git). Commands, PowerShell and Bash:
+# infra/helm/observability/README.md, "Grafana admin Secret" and "Slack webhook Secret".
 kubectl apply -f infra/argocd/
 kubectl get application sitepulse sitepulse-observability -n argocd
 ```
@@ -407,6 +408,16 @@ Secret of its own; it reads the hand-made `grafana-admin` Secret by reference, w
 not manage. The same Application syncs it, with the same prune and self-heal. The Grafana PVC is
 protected like the Prometheus PVC. Grafana's first start can take over 10 minutes (database
 migrations), and the Application shows `Progressing` until then.
+
+**Alertmanager and the alert rules need no project change either.** The rules and the
+Alertmanager configuration are ConfigMaps, and Alertmanager is a Deployment with a ClusterIP Service:
+kinds the project already allows. The Slack webhook lives in the hand-made Secret
+`alertmanager-slack` (key `webhook-url`), which the Pod mounts as a file. Mounting an existing
+Secret needs no Argo CD permission, and because the project still has no Secret kind, Argo CD can
+never create, overwrite or prune it. No PVC: Alertmanager keeps its silences on an `emptyDir`.
+`infra/argocd/` itself is unchanged by this milestone. The existing Application syncs the new
+resources once the branch is merged to `main`. Create `alertmanager-slack` **before** that sync,
+otherwise the Alertmanager Pod waits in `ContainerCreating`.
 
 `kubectl apply -f infra/argocd/` re-applies the two existing files unchanged and adds the two new
 ones. The `--dry-run=client -o yaml | kubectl apply` form makes namespace creation repeatable: it
@@ -431,8 +442,13 @@ credentials:
 - `kubeconform` v0.8.0, strict, against Kubernetes 1.36.4 schemas (pinned commit).
 - `kubeconform` against JSON schemas generated from the **Argo CD v3.6.6** Application and
   AppProject CRDs.
-- `promtool check config` on the rendered `prometheus.yml`, with the same pinned Prometheus image
-  the chart deploys (`scripts/tests/extract-prometheus-config.py` enforces that they match).
+- `promtool check config` on the rendered `prometheus.yml` and alert rules, `promtool check rules`
+  and `promtool test rules` (unit tests of every alert), with the same pinned Prometheus image the
+  chart deploys (`scripts/tests/extract-prometheus-config.py` enforces that they match).
+- `amtool check-config` on the rendered `alertmanager.yml`, with the pinned Alertmanager image.
+- `scripts/tests/check-alerting.py`: the ten alerts with severity, component, runbook and only real
+  metrics, severity routes and inhibition, the webhook only from the Secret file, and no Slack
+  webhook URL anywhere in the repository.
 - `scripts/tests/check-argocd.py`: the decisions a schema cannot check, for **both** Applications and
   AppProjects:
   - SitePulse: the sync-wave order, the migration hook and its delete policy, PVC
@@ -441,11 +457,15 @@ credentials:
     `worker-metrics` Service selecting exactly the worker Pods on port 9464.
   - Observability: branch, path and namespace, the project's exact whitelists, the rendered resource
     set (no other monitoring components), ClusterIP Services, pinned images, the protected
-    Prometheus PVC, 7-day retention, the four scrape jobs, and read-only KSM RBAC without Secrets,
+    Prometheus PVC, 7-day retention, the five scrape jobs, and read-only KSM RBAC without Secrets,
     bound only to its own ServiceAccount.
   - Grafana: protected PVC, no token, non-root 472, the admin password only from `grafana-admin`,
     no anonymous access, one default read-only datasource with uid `sitepulse-prometheus`, a file
     provider the UI cannot change, and the rendered dashboards identical to the files in Git.
+  - Alerting: the rules mounted and loaded by `rule_files`, Prometheus sending only to the
+    Alertmanager Service, Alertmanager unclustered, non-root, read-only, without a PVC or token,
+    the Secret `alertmanager-slack` mounted (not optional) exactly where `api_url_file` reads it,
+    no webhook in environment variables, and nothing exposed outside the cluster.
 - `scripts/tests/check-grafana-dashboard.py`: dashboard JSON, datasource uids, only real metric
   names, and every query parsed by the pinned Prometheus image.
 

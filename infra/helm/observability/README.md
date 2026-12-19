@@ -1,13 +1,14 @@
-# SitePulse observability: Prometheus, kube-state-metrics and Grafana (local Kind)
+# SitePulse observability: Prometheus, kube-state-metrics, Grafana and Alertmanager (local Kind)
 
 This chart collects and stores metrics for SitePulse on the local Kind cluster. It is deployed
 only by the Argo CD Application `sitepulse-observability` (`infra/argocd/30-observability-application.yaml`)
 into the namespace `observability`. Nothing in it is reachable from outside the cluster.
 
-It is deliberately small: three components, no operator, no CRDs. Prometheus collects and stores,
-kube-state-metrics reports Kubernetes object state, and Grafana shows both on a dashboard that is
-provisioned from Git ([Grafana](#grafana)). **Not included:** Alertmanager, alert rules, the
-Prometheus Operator, Node Exporter, cAdvisor. Those belong to later milestones.
+It is deliberately small: four components, no operator, no CRDs. Prometheus collects, stores and
+evaluates the alert rules, kube-state-metrics reports Kubernetes object state, Grafana shows both on
+a dashboard that is provisioned from Git ([Grafana](#grafana)), and Alertmanager sends alerts to
+Slack ([Alerting](#alerting)). **Not included:** the Prometheus Operator, Node Exporter, cAdvisor,
+log and trace collection.
 
 ## Why two components
 
@@ -50,6 +51,7 @@ Kubernetes *knows about objects*: their spec and status.
 | `sitepulse-server` | `server.sitepulse.svc.cluster.local:3000` | `/metrics` |
 | `sitepulse-worker` | `worker-metrics.sitepulse.svc.cluster.local:9464` | `/metrics` |
 | `kube-state-metrics` | `kube-state-metrics.observability.svc.cluster.local:8080` | `/metrics` |
+| `alertmanager` | `alertmanager.observability.svc.cluster.local:9093` | `/metrics` |
 
 The server is scraped through its own ClusterIP Service, **never through the client's Nginx**:
 Nginx answers `/api/metrics` with 404 on purpose (Milestone 1). The worker's Service
@@ -66,9 +68,11 @@ discovery and no Kubernetes API access at all: it runs without a ServiceAccount 
 | Prometheus | `quay.io/prometheus/prometheus:v3.13.7` | Official image. v3.13 is the current **LTS** line, supported until 2027-07-31 ([release cycle](https://prometheus.io/docs/introduction/release-cycle/)); v3.13.7 is its latest patch ([releases](https://github.com/prometheus/prometheus/releases)). The newer v3.17.0 was two days old at the time of writing. |
 | kube-state-metrics | `registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0` | Official image, latest release ([releases](https://github.com/kubernetes/kube-state-metrics/releases)). The [compatibility matrix](https://github.com/kubernetes/kube-state-metrics#compatibility-matrix) pairs it with client-go v1.37; the maintainers support only the latest release. The cluster runs Kubernetes v1.36.4. |
 | Grafana | `grafana/grafana:13.4.0` | Official Grafana OSS image, latest stable release (2026-12-08, [releases](https://github.com/grafana/grafana/releases)). |
+| Alertmanager | `quay.io/prometheus/alertmanager:v0.35.1` | Official image from the Prometheus project, latest stable release (2026-11-24, [releases](https://github.com/prometheus/alertmanager/releases)). Same registry as Prometheus. |
 
 Tags are pinned. The chart refuses `latest`, `main`, `master` and empty tags. CI checks the
-Prometheus configuration with the `promtool` of the same image.
+Prometheus configuration and rules with the `promtool` of the same image, and the Alertmanager
+configuration with the `amtool` of the same image.
 
 ## Chart structure
 
@@ -78,12 +82,19 @@ infra/helm/observability/
 ├── values.yaml                        all settings, documented inline
 ├── dashboards/
 │   └── sitepulse-overview.json        the Grafana dashboard (provisioned from Git)
+├── rules/
+│   └── sitepulse-alerts.yml           native Prometheus alert rules (10 alerts)
+├── alertmanager/
+│   └── alertmanager.yml               routing, grouping, inhibition, Slack receivers (no credentials)
 └── templates/
     ├── _helpers.tpl                   labels, pinned-image guard, KSM collector -> API group map
-    ├── prometheus-configmap.yaml      prometheus.yml (the four scrape jobs)
+    ├── prometheus-configmap.yaml      prometheus.yml (five scrape jobs, rule_files, Alertmanager address)
+    ├── prometheus-rules.yaml          ConfigMap prometheus-rules (rules/*.yml)
     ├── prometheus.yaml                PVC prometheus-data, Service prometheus, Deployment prometheus
     ├── grafana.yaml                   PVC grafana-data, Service grafana, Deployment grafana
     ├── grafana-provisioning.yaml      ConfigMaps: datasource, dashboard provider, dashboards
+    ├── alertmanager-configmap.yaml    ConfigMap alertmanager-config (alertmanager/alertmanager.yml)
+    ├── alertmanager.yaml              Service alertmanager, Deployment alertmanager (no PVC)
     └── kube-state-metrics.yaml        ServiceAccount, ClusterRole, ClusterRoleBinding, Service, Deployment
 ```
 
@@ -144,7 +155,7 @@ kubectl auth can-i delete pods --as=system:serviceaccount:observability:kube-sta
 ## Deployment (GitOps)
 
 Argo CD deploys this chart. Do not `helm install` it. The Argo CD side is described in
-[`infra/argocd/README.md`](../../argocd/README.md#15-observability-prometheus-and-kube-state-metrics).
+[`infra/argocd/README.md`](../../argocd/README.md#15-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 Short version, after the branch is merged to `main`:
 
 ```powershell
@@ -186,7 +197,7 @@ kubectl port-forward -n observability svc/prometheus 9090:9090
 Leave it running and open <http://localhost:9090>. The Service is ClusterIP, so port-forward is the
 only way in, from your machine only.
 
-**Scrape targets:** Status > Target health (<http://localhost:9090/targets>). All four jobs should
+**Scrape targets:** Status > Target health (<http://localhost:9090/targets>). All five jobs should
 be `UP`. From the command line, in a second terminal:
 
 ```powershell
@@ -201,7 +212,7 @@ Paste into the Graph page. They return data once the targets have been scraped a
 
 | Query | Shows |
 |---|---|
-| `up` | 1 per healthy target, 0 per failing target (4 series). |
+| `up` | 1 per healthy target, 0 per failing target (5 series). |
 | `up{job="sitepulse-server"}` | Is the API server being scraped? |
 | `up{job="sitepulse-worker"}` | Is the worker being scraped? |
 | `sitepulse_http_requests_total` | Requests per method, route template and status. |
@@ -406,6 +417,377 @@ metrics do not exist here. `scripts/tests/check-grafana-dashboard.py` fails if o
 | Dashboard missing | `kubectl logs deploy/grafana -n observability` and search for `provisioning.dashboard`. A JSON syntax error is logged there (CI would have caught it). |
 | `permission denied` on `/var/lib/grafana` | The volume is not writable for uid 472. The chart sets `fsGroup: 472`; check that the Pod's `securityContext` was not changed. |
 
+## Alerting
+
+**Prometheus → Alertmanager → Slack.** Prometheus evaluates the alert rules every 15 s. When a
+rule's condition has held for its `for` duration, Prometheus sends the alert to Alertmanager.
+Alertmanager deduplicates, groups, inhibits and routes the alerts, then posts to a dedicated Slack
+channel through an incoming webhook. Both run in this chart and are synced by the same Argo CD
+Application. No Prometheus Operator, no `PrometheusRule` CRD.
+
+```text
+ Git: rules/sitepulse-alerts.yml           Git: alertmanager/alertmanager.yml
+        |  ConfigMap prometheus-rules             |  ConfigMap alertmanager-config (no credentials)
+        v  (mounted at /etc/prometheus-rules)     v
+ Deployment prometheus ---- alerts ----> Deployment alertmanager (:9093, ClusterIP) ---- HTTPS ----> Slack
+   rule_files, evaluation every 15s       group, dedupe, inhibit, route       ^          #sitepulse-alerts
+                                                                              |
+                         hand-made Secret alertmanager-slack (key webhook-url), mounted read-only
+                         as /etc/alertmanager-secrets/slack-webhook-url, read via api_url_file
+```
+
+| Responsibility | Prometheus | Alertmanager |
+|---|---|---|
+| Decides **whether** something is wrong (PromQL, thresholds, `for`) | yes | no |
+| Removes duplicates, **groups** related alerts into one message | no | yes |
+| **Routes** by severity to a receiver, with timing per route | no | yes |
+| **Inhibits** redundant alerts, applies **silences** | no | yes |
+| Talks to Slack, retries failed deliveries, reports **resolved** | no | yes |
+
+Prometheus finds Alertmanager at the static address
+`alertmanager.observability.svc.cluster.local:9093`, like its scrape targets. It also scrapes
+Alertmanager (job `alertmanager`) for delivery metrics.
+
+### Alert rules
+
+`rules/sitepulse-alerts.yml` is a native Prometheus rule file. The chart ships every `rules/*.yml`
+unchanged as the ConfigMap `prometheus-rules`, and `prometheus.yml` loads them through
+`rule_files: [/etc/prometheus-rules/*.yml]`. Changing a rule in Git changes the
+`checksum/rules` annotation, so Argo CD restarts Prometheus with the new rules. The TSDB stays on
+its PVC.
+
+| Alert | Severity | Fires when | for |
+|---|---|---|---|
+| `PrometheusTargetMissing` | warning | Any scrape target has `up == 0`. | 5m |
+| `SitePulseAPIDown` | critical | `up{job="sitepulse-server"} == 0` | 2m |
+| `SitePulseWorkerMetricsDown` | critical | `up{job="sitepulse-worker"} == 0` | 3m |
+| `SitePulseDeploymentReplicasUnavailable` | warning | `spec_replicas - available_replicas > 0` for a Deployment in `sitepulse`. | 10m |
+| `SitePulseContainerRestarting` | warning | 3 or more restarts in 15 min of a container in `sitepulse` or `observability`. | 5m |
+| `SitePulseHighAPIErrorRate` | warning | More than 5 % of API responses are 5xx (5 min window), with at least 20 requests. | 10m |
+| `SitePulseHighAPILatency` | warning | API p95 above 1 s (5 min window, matched routes only), with at least 20 requests. | 10m |
+| `SitePulseWorkerHeartbeatMissing` | critical | The worker endpoint answers (`up == 1`) but the heartbeat is older than 2 min or missing. | 2m |
+| `SitePulseWorkerScanStalled` | warning | The last successful scan is more than 10 min old (and there has been one since the worker started). | 5m |
+| `SitePulseHighScanFailureRate` | warning | More than 20 % of scans fail (10 min window), with at least 10 scans. | 10m |
+
+Every rule has `severity`, `component` (`api`, `worker`, `kubernetes` or `prometheus`), `summary`,
+`description` and a `runbook_url` that links to its section in [Investigating an alert](#investigating-an-alert).
+
+How the rules avoid false or misleading alerts:
+- **Startup and short outages:** every rule has a `for` duration that is longer than a normal
+  rollout. The API Deployment waits for migrations, and Grafana's first start is covered by the
+  10-minute replica rule and the restart rule, not by `up`.
+- **No traffic:** ratios use `rate()/rate()`. With no traffic that is `0/0 = NaN`, and NaN never
+  compares true. A minimum-traffic condition (`and sum(increase(...)) >= N`) also stops one failed
+  request out of two from paging anyone.
+- **Fresh starts:** the scan timestamps are `0` until the first scan. `SitePulseWorkerScanStalled`
+  ignores `0`, otherwise every restart would look like 56 years without a scan.
+- **No double alert for one cause:** `SitePulseWorkerHeartbeatMissing` requires `up == 1`. When
+  the endpoint is down, only `SitePulseWorkerMetricsDown` fires. Alertmanager's inhibition handles
+  the remaining overlaps (below).
+- **Only real metrics:** `scripts/tests/check-alerting.py` checks every metric name against the
+  instrumentation code and the kube-state-metrics series. Every alert is unit-tested with
+  `promtool test rules` (`scripts/tests/prometheus/sitepulse-alerts.test.yml`), including the
+  cases that must *not* fire.
+
+**Known limitation:** the worker exports no "number of active targets" metric. If every target is
+deliberately deactivated for more than 10 minutes, `SitePulseWorkerScanStalled` fires. Silence it
+(below) for as long as monitoring is paused.
+
+### Alertmanager configuration
+
+`alertmanager/alertmanager.yml`, shipped unchanged as the ConfigMap `alertmanager-config`:
+
+| Setting | Value | Meaning |
+|---|---|---|
+| Default receiver | `slack-default` | Anything without a known severity, for example a hand-made test alert. Neutral blue. |
+| `severity="critical"` | `slack-critical` | Red. `group_wait: 10s`, reminder every **1h**. |
+| `severity="warning"` | `slack-warning` | Yellow. `group_wait: 30s`, reminder every **4h**. |
+| `group_by` | `[alertname, component]` | Three restarting Pods of the same component become one message. |
+| `group_wait` | 30s (critical 10s) | How long to wait for related alerts before the first message. |
+| `group_interval` | 5m | The earliest Alertmanager sends an update to a group (new or resolved alerts). |
+| `repeat_interval` | 4h (critical 1h) | Reminder for a group that is still firing and unchanged. |
+| `send_resolved` | true | A green "RESOLVED" message when the problem ends. |
+
+**Inhibition** (suppress redundant alerts while a related critical alert fires):
+1. `severity="critical"` suppresses `severity="warning"` with the **same `component`**. With the API
+   down, its latency and error-rate warnings add nothing. With the worker down, the scan warnings
+   cannot even be evaluated.
+2. `SitePulseAPIDown` / `SitePulseWorkerMetricsDown` suppress `PrometheusTargetMissing` for the
+   **same `job`**. You get the specific alert, not the generic one as well.
+
+`equal` treats a missing label as equal. Give every test alert a `component`, otherwise a critical
+test alert without one would also suppress other warnings that lack the label.
+
+All three receivers post to the same webhook, and an incoming webhook is bound to one channel.
+`channel: "#sitepulse-alerts"` documents the intent; Slack apps ignore channel overrides.
+
+**Alertmanager storage:** a single replica with clustering disabled (`--cluster.listen-address=`).
+It is replaced with `Recreate`, because two unclustered instances side by side would both notify.
+Its only state, the silences and the notification log, is kept on a 64Mi `emptyDir` for 120h. That
+survives container restarts but **not a new Pod** (a rollout or node change): active silences are
+lost and a still-firing group may be notified once more. A PVC would avoid that, but it adds a
+volume to protect and back up for very little benefit on a local, single-user cluster.
+
+**Security and resources:** the same conventions as Prometheus. Non-root (`nobody`, uid 65534),
+`RuntimeDefault` seccomp, read-only root filesystem, no privilege escalation, all capabilities
+dropped, no ServiceAccount token. ClusterIP only, with no Ingress, NodePort or LoadBalancer.
+Requests 10m CPU / 32Mi, limits 100m / 128Mi. Readiness `/-/ready`, liveness `/-/healthy`.
+
+### Slack webhook Secret (before the sync)
+
+1. In Slack, create a channel for SitePulse alerts only, for example `#sitepulse-alerts`.
+2. Create a Slack app (<https://api.slack.com/apps> > Create New App > From scratch), open
+   **Incoming Webhooks**, turn it on, then click **Add New Webhook to Workspace** and pick that
+   channel. Copy the webhook URL (`https://hooks.slack.com/services/...`). It is a credential:
+   anyone who has it can post to the channel.
+3. Create the Secret by hand. Its name is **`alertmanager-slack`**, its key **`webhook-url`**, in
+   the namespace `observability`. The commands below prompt for the URL without echoing it, so it
+   ends up neither in your shell history nor in a file.
+
+**PowerShell:**
+
+```powershell
+kubectl config current-context        # must print kind-sitepulse
+$secure = Read-Host 'Slack incoming webhook URL' -AsSecureString
+$url = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+kubectl create secret generic alertmanager-slack -n observability --from-literal=webhook-url=$url
+Remove-Variable url, secure
+```
+
+**Bash/WSL:**
+
+```bash
+read -rsp 'Slack incoming webhook URL: ' SLACK_WEBHOOK_URL; echo
+kubectl create secret generic alertmanager-slack -n observability --from-literal=webhook-url="$SLACK_WEBHOOK_URL"
+unset SLACK_WEBHOOK_URL
+```
+
+Check it without printing the value: `kubectl get secret alertmanager-slack -n observability` should
+show `DATA 1`. To rotate the URL, delete and recreate the Secret with the commands above (only this
+Secret). The kubelet updates the mounted file within about a minute, and Alertmanager reads the file
+on every send, so no restart is needed.
+
+How the credential stays out of Git and away from Argo CD:
+- The URL is **only** in the Secret. `alertmanager.yml` has `api_url_file:` (a path), never `api_url:`.
+  `values.yaml` holds only the Secret's name and key. The ConfigMap therefore contains no credential.
+- The Pod mounts the Secret as a read-only **file** (mode 0440, group `nobody`), not as an
+  environment variable, so `kubectl describe pod` and process environments never show it.
+  Alertmanager logs failed deliveries with the URL replaced by `<redacted>` (tested), and
+  `/api/v2/status` shows only the file path (tested).
+- The chart renders no Secret, and the AppProject does not allow Argo CD to manage Secrets. Argo CD
+  only prunes resources it tracks, so it **never creates, overwrites, prunes or self-heals** this
+  Secret.
+- The volume is not `optional`. Without the Secret the Alertmanager Pod waits in
+  `ContainerCreating`, which shows up in Argo CD as Progressing or Degraded, instead of running and
+  silently never notifying. Prometheus and Grafana are unaffected.
+- CI (`check-alerting.py`) fails if anything that looks like a Slack webhook URL is committed anywhere
+  in the repository.
+
+### What Git manages, what you create, what you never delete
+
+| Resource | Managed by | Notes |
+|---|---|---|
+| Deployments, Services, ConfigMaps (`prometheus-config`, `prometheus-rules`, `alertmanager-config`, `grafana-*`), KSM RBAC | Git / Argo CD | Change them in Git. Self-heal undoes manual edits. |
+| Namespace `observability` | You, once | Prerequisite. **Never delete it**: it holds the PVCs and the Secrets. |
+| Secret `grafana-admin` | You, once | **Never regenerate it** casually: Grafana keeps the password it started with. |
+| Secret `alertmanager-slack` | You, once | Recreate only to rotate the webhook. |
+| PVC `prometheus-data`, PVC `grafana-data` | Git, with `Prune=false,Delete=false` | **Never delete them**: metrics history and Grafana's database. |
+| Alertmanager silences | Alertmanager (emptyDir) | Lost when the Pod is replaced; recreate them if needed. |
+
+### Deploy with Argo CD
+
+No new Argo CD objects. The existing `sitepulse-observability` Application syncs Alertmanager and
+the rules with the rest of the chart. The AppProject is unchanged, because the chart still renders
+only ConfigMaps, Services and Deployments, and mounting an existing Secret into a Pod needs no Argo
+CD permission. After the branch is merged to `main`:
+
+```powershell
+kubectl config current-context        # must print kind-sitepulse
+# 1. The Secret (above), BEFORE the sync, so Alertmanager can start.
+kubectl get secret alertmanager-slack -n observability
+# 2. Argo CD picks up main within ~3 minutes (or click Refresh in the UI).
+kubectl get application sitepulse-observability -n argocd -w     # wait for Synced / Healthy
+kubectl get pods -n observability                                  # alertmanager-... 1/1 Running
+```
+
+Prometheus restarts once (new configuration and rules). Its data stays on `prometheus-data`.
+
+If the server and worker images still predate Milestone 1 ([Rebuild the SitePulse images
+first](#rebuild-the-sitepulse-images-first)), `SitePulseAPIDown` and `SitePulseWorkerMetricsDown`
+fire for real within minutes, because those images have no metrics endpoints. Rebuild them first,
+or treat those two alerts as your first test.
+
+### Verify Alertmanager
+
+```powershell
+kubectl port-forward -n observability svc/alertmanager 9093:9093    # terminal 1
+kubectl port-forward -n observability svc/prometheus 9090:9090      # terminal 2
+```
+
+| Check | Command (terminal 3) | Expected |
+|---|---|---|
+| Alertmanager healthy | `Invoke-WebRequest -UseBasicParsing http://localhost:9093/-/ready` | `200` |
+| Configuration loaded | `(Invoke-RestMethod http://localhost:9093/api/v2/status).config.original` | Shows the routes; `api_url_file`, never a URL |
+| Prometheus loaded the rules | `(Invoke-RestMethod http://localhost:9090/api/v1/rules).data.groups.rules \| Select-Object name, health, state` | 10 rules, `health` = `ok` |
+| Prometheus talks to Alertmanager | `(Invoke-RestMethod http://localhost:9090/api/v1/alertmanagers).data.activeAlertmanagers` | `http://alertmanager.observability.svc.cluster.local:9093/api/v2/alerts` |
+| Alerts sent / failed by Prometheus | PromQL `prometheus_notifications_sent_total`, `prometheus_notifications_errors_total` | errors stay 0 |
+| Slack deliveries | PromQL `sum by (reason) (alertmanager_notifications_failed_total{integration="slack"})` | 0 |
+
+The UIs: <http://localhost:9090/alerts> (rules and their state: inactive, pending, firing) and
+<http://localhost:9093> (alerts as Alertmanager sees them, with silences).
+
+### Test a notification (safe)
+
+`amtool` ships in the Alertmanager image. A hand-made alert goes straight into Alertmanager and
+exercises routing, grouping, inhibition and the real Slack delivery, without breaking anything.
+`kubectl exec` runs the commands inside the Pod, so they need no port-forward. Test alerts resolve
+by themselves after 5 minutes (`resolve_timeout`).
+
+```powershell
+$am = '--alertmanager.url=http://localhost:9093'
+# 1. Routing (warning) and grouping: two alerts, ONE Slack message "[FIRING:2] SitePulseTestGrouping (warning)".
+kubectl exec -n observability deploy/alertmanager -- amtool alert add alertname=SitePulseTestGrouping severity=warning component=test-group instance=a --annotation=summary="Test alert A" --annotation=description="Manual test, ignore" $am
+kubectl exec -n observability deploy/alertmanager -- amtool alert add alertname=SitePulseTestGrouping severity=warning component=test-group instance=b --annotation=summary="Test alert B" --annotation=description="Manual test, ignore" $am
+# 2. Routing (critical) and inhibition: the critical alert arrives in red; the warning with the same component is NOT sent.
+kubectl exec -n observability deploy/alertmanager -- amtool alert add alertname=SitePulseTestCritical severity=critical component=test-inhibit --annotation=summary="Test critical" --annotation=description="Manual test, ignore" $am
+kubectl exec -n observability deploy/alertmanager -- amtool alert add alertname=SitePulseTestSuppressed severity=warning component=test-inhibit --annotation=summary="Must not arrive" --annotation=description="Inhibited" $am
+# 3. What Alertmanager did with them: receiver per alert, and "suppressed" for the inhibited one.
+kubectl exec -n observability deploy/alertmanager -- amtool alert query --active --inhibited $am
+```
+
+Within about 30 seconds Slack shows **three** messages: `SitePulseTestGrouping` (yellow, 2 alerts),
+`SitePulseTestCritical` (red), and nothing for `SitePulseTestSuppressed`. About 5 minutes later the
+"RESOLVED" messages follow. Delivery to Slack is verified only once you see the messages in the
+channel. The Alertmanager API only proves that Alertmanager tried.
+
+To test the full path **Prometheus → Alertmanager**, look at a real alert in
+<http://localhost:9090/alerts> going pending → firing, then in <http://localhost:9093>. Do not stop
+SitePulse components to provoke one. The API and worker alerts are covered by the unit tests, and
+the routing by the test above.
+
+### Silence an alert
+
+For planned work, or for `SitePulseWorkerScanStalled` while targets are deliberately paused:
+
+```powershell
+$am = '--alertmanager.url=http://localhost:9093'
+kubectl exec -n observability deploy/alertmanager -- amtool silence add alertname=SitePulseWorkerScanStalled --duration=2h --author="$env:USERNAME" --comment="Targets paused for maintenance" $am
+kubectl exec -n observability deploy/alertmanager -- amtool silence query $am
+kubectl exec -n observability deploy/alertmanager -- amtool silence expire <silence-id> $am
+```
+
+The UI works as well (<http://localhost:9093> > New Silence). Silenced alerts still show in
+Prometheus. Alertmanager only stops notifying. Silences are lost when the Alertmanager Pod is
+replaced (emptyDir).
+
+### Troubleshooting notification delivery
+
+Work along the path. The first step that fails is where the problem is.
+
+| Symptom | Cause and fix |
+|---|---|
+| Pod `ContainerCreating`, event `secret "alertmanager-slack" not found` | Create the Secret ([above](#slack-webhook-secret-before-the-sync)). The Pod starts by itself. |
+| Rule `health` is `err` in `/api/v1/rules` | A PromQL runtime error (`lastError` field). CI's promtool checks should have caught syntax problems. |
+| Rule `pending`, never `firing` | The `for` duration has not elapsed yet, or the condition flaps. Compare with the table above. |
+| `activeAlertmanagers` empty, or `prometheus_notifications_errors_total` rising | Prometheus cannot reach `alertmanager.observability.svc.cluster.local:9093`. Run `kubectl get endpoints alertmanager -n observability`. |
+| Alert in Alertmanager, state `suppressed` | Inhibited or silenced (`amtool alert query --inhibited --silenced` shows which). Working as intended. |
+| Alert `active` but no Slack message | Wait `group_wait`. Then check `kubectl logs deploy/alertmanager -n observability` for `Notify attempt failed` (the URL is shown as `<redacted>`). |
+| Log `unexpected status code 404` / `no_service` / `invalid_token` | The webhook was revoked or mistyped. Create a new webhook in Slack and recreate the Secret. |
+| Log `no such host` / `i/o timeout` | The cluster has no outbound HTTPS to `hooks.slack.com`. Check the host's internet access and proxy. |
+| `alertmanager_notifications_failed_total{reason="fileReadError"}` | The Secret file is missing or empty, or the key is not `webhook-url`. |
+| Messages arrive, but in the wrong channel | An incoming webhook always posts to the channel it was created for. Create one for the dedicated channel. |
+| Silences disappeared | The Pod was replaced (emptyDir). Recreate them. |
+
+### Investigating an alert
+
+#### PrometheusTargetMissing
+
+A target is not being scraped. Open <http://localhost:9090/targets> and read `lastError` for the
+job in the alert. `connection refused` or `no such host` means the Service or Pod is gone:
+`kubectl get pods,svc -n <namespace>`. A `404` means the image has no `/metrics` endpoint (rebuild
+it). For `kube-state-metrics`, also check `kubectl logs deploy/kube-state-metrics -n observability`.
+For `alertmanager`, notifications are probably not being sent either. Check the Pod directly.
+
+#### SitePulseAPIDown
+
+```powershell
+kubectl get pods -n sitepulse -l app.kubernetes.io/component=server
+kubectl describe deploy/server -n sitepulse
+kubectl logs deploy/server -n sitepulse --tail=100
+```
+
+Common causes: the database is unreachable (`kubectl get pods -n sitepulse -l app.kubernetes.io/component=postgres`),
+the Pod is stuck in its `wait-for-migrations` init container (check the migration Job in Argo CD),
+or an image that predates Milestone 1 (404 on `/metrics`).
+
+#### SitePulseWorkerMetricsDown
+
+```powershell
+kubectl get pods -n sitepulse -l app.kubernetes.io/component=worker
+kubectl logs deploy/worker -n sitepulse --tail=100
+kubectl get endpoints worker-metrics -n sitepulse
+```
+
+No ready Pod means the worker crashed or cannot start (database, configuration). A running Pod
+with empty endpoints means the readiness or label selector is wrong. A log line "Worker metrics
+server could not start" means port 9464 is in use or misconfigured (`WORKER_METRICS_PORT`).
+
+#### SitePulseDeploymentReplicasUnavailable
+
+```powershell
+kubectl get deploy -n sitepulse
+kubectl describe deploy/<deployment> -n sitepulse          # conditions, events
+kubectl get pods -n sitepulse -l app.kubernetes.io/component=<deployment>
+```
+
+Look for `ImagePullBackOff` (an image not loaded into Kind: `kind load docker-image ...`), `Pending`
+(resources or PVC), init containers still waiting, or a crash loop. Argo CD's UI shows the same
+events per resource.
+
+#### SitePulseContainerRestarting
+
+```powershell
+kubectl get pods -n <namespace>
+kubectl logs <pod> -n <namespace> -c <container> --previous     # the log of the crashed run
+kubectl describe pod <pod> -n <namespace>                        # Last State: OOMKilled / Error, exit code
+```
+
+`OOMKilled` means the memory limit is too low. An error exit is the application failing at startup.
+Liveness probe failures appear as events, and mean the process is too slow or hung.
+
+#### SitePulseHighAPIErrorRate
+
+In Grafana, look at **Requests per second by status code** and **by route**. PromQL:
+`sum by (route, status_code) (rate(sitepulse_http_requests_total{status_code=~"5.."}[5m]))`. Then
+`kubectl logs deploy/server -n sitepulse --tail=200`. 5xx responses on `/health` mean the
+database is down (the probes count as traffic).
+
+#### SitePulseHighAPILatency
+
+PromQL: `histogram_quantile(0.95, sum by (le, route) (rate(sitepulse_http_request_duration_seconds_bucket[5m])))`
+shows which route is slow. Usual causes: slow database queries, a saturated connection pool, or CPU
+throttling at the 500m limit (`kubectl describe pod` shows the limits).
+
+#### SitePulseWorkerHeartbeatMissing
+
+The process answers HTTP but its heartbeat timer stopped, or the image does not export the
+heartbeat. Check `kubectl logs deploy/worker -n sitepulse` and the image tag. A restart
+(`kubectl rollout restart deployment/worker -n sitepulse`) restores service. Find the cause in the
+logs first.
+
+#### SitePulseWorkerScanStalled
+
+Compare the heartbeat and the last successful scan on the dashboard panel **Worker liveness vs
+progress**. A fresh heartbeat with an old scan means the scan loop is stuck or every scan fails.
+Check `SitePulseHighScanFailureRate` and the worker logs. If there are deliberately no active
+targets, silence the alert.
+
+#### SitePulseHighScanFailureRate
+
+A failure means a scan could not complete (`performScan` threw). A website being DOWN is a
+successful scan. `kubectl logs deploy/worker -n sitepulse | Select-String "Scan failed"` shows the
+error per target. Usually the database is unavailable, or targets were deleted while being scanned.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -418,6 +800,7 @@ metrics do not exist here. `scripts/tests/check-grafana-dashboard.py` fails if o
 | Prometheus Pod `Pending` | `kubectl describe pvc prometheus-data -n observability`. On Kind the volume binds when the Pod is scheduled. |
 | KSM logs `forbidden` | A collector was enabled without matching RBAC. The chart generates both from `kubeStateMetrics.collectors`, so this means the templates were edited by hand. |
 | Grafana problems | See [Troubleshooting Grafana](#troubleshooting-grafana). |
+| Alerts or Slack problems | See [Troubleshooting notification delivery](#troubleshooting-notification-delivery). |
 | Data gone after a restart | It should not be: the TSDB is on the PVC (tested). Check that `prometheus-data` is still Bound to the same volume. |
 
 ## Validation in CI
@@ -426,15 +809,39 @@ metrics do not exist here. `scripts/tests/check-grafana-dashboard.py` fails if o
 
 - `helm lint --strict` and `helm template` of this chart (job `helm`).
 - `kubeconform -strict` against the Kubernetes 1.36.4 schemas (job `argocd`).
-- `promtool check config` on the rendered `prometheus.yml`, run with the pinned Prometheus image.
+- `promtool check config` on the rendered `prometheus.yml` **and** the rendered rule files, mounted
+  where the chart mounts them, run with the pinned Prometheus image. A missing or broken rule file
+  fails here, and `helm template` already fails if `rules/` is empty.
+- `promtool check rules` on `rules/sitepulse-alerts.yml`.
+- `promtool test rules scripts/tests/prometheus/sitepulse-alerts.test.yml`: every alert fires with the
+  expected labels and annotations after its `for` duration. It stays quiet while pending, when idle
+  (0/0), at low traffic, on a fresh start (timestamp 0) and on a healthy system.
+- `amtool check-config` on the rendered `alertmanager.yml`, run with the pinned Alertmanager image
+  (the step fails if the chart deploys another one). No real webhook is needed, because the
+  configuration only names the Secret file.
+- `scripts/tests/check-alerting.py`:
+  - the ten expected alerts, each with severity, component, `for`, summary, description and a
+    runbook link to an existing README section;
+  - only real metric names;
+  - minimum-traffic guards on the ratios;
+  - critical and warning routes to existing receivers, and the critical-inhibits-warning rule;
+  - the webhook read only through `api_url_file` (never `api_url`);
+  - **no Slack webhook URL committed anywhere in the repository**.
 - `scripts/tests/check-grafana-dashboard.py`:
   - every dashboard is valid JSON, and every panel and query uses datasource `sitepulse-prometheus`;
   - only metric names that the server, worker and kube-state-metrics really export are used, checked against the `name:` fields in `server/src/metrics` and `worker/src/metrics`;
   - no CPU or memory metrics are used;
   - every query is parsed by the pinned Prometheus image, so PromQL errors fail CI.
 - `scripts/tests/check-argocd.py`: the chart renders exactly the expected resources, ClusterIP
-  Services, pinned official images, a protected PVC, 7-day retention, no Prometheus token, the four
-  scrape jobs, and read-only KSM RBAC without Secrets, bound only to its ServiceAccount.
+  Services, pinned official images, a protected PVC, 7-day retention, no Prometheus token, the five
+  scrape jobs, and read-only KSM RBAC without Secrets, bound only to its ServiceAccount. For
+  alerting, it also checks:
+  - the rules ConfigMap is mounted and loaded by `rule_files`, and is identical to Git;
+  - Prometheus sends alerts only to the Alertmanager Service;
+  - Alertmanager is unclustered, non-root and read-only, with no PVC, no token and no exposure
+    outside the cluster;
+  - the `alertmanager-slack` Secret is mounted, not optional, exactly where `api_url_file` reads it,
+    and not passed through environment variables.
 
 ## What was verified
 
@@ -463,6 +870,41 @@ Results:
 - All 20 API and worker queries returned real data through Grafana's query API. The 7 Kubernetes
   queries were empty, as expected without kube-state-metrics.
 - The first start took 11.5 minutes (migrations) and a restart took 20 s, hence the startup probe.
+
+**Alerting (Milestone 4)** was tested with Docker only, with throwaway containers on a private
+Docker network and no Kubernetes cluster. The setup:
+- Prometheus v3.13.7 with the chart's rendered `prometheus.yml` and rules.
+- Alertmanager v0.35.1 with `alertmanager/alertmanager.yml` from Git, as uid 65534, read-only, no
+  capabilities, reachable under the same DNS name as the Kubernetes Service. Its "Secret" file held
+  a fake webhook pointing at a small local HTTP server that **stood in for Slack** and printed
+  each payload.
+
+Results:
+- Prometheus loaded all 10 rules with `health: ok` and listed the Alertmanager as active.
+- Alertmanager was healthy and ready, with clustering disabled. Its `/api/v2/status` showed the
+  `api_url_file` path but never the URL.
+- **Real alerts:** the SitePulse targets did not exist in this setup, so `SitePulseAPIDown`
+  (after 2 min) and `SitePulseWorkerMetricsDown` (after 3 min) fired in Prometheus, reached
+  Alertmanager, were routed to `slack-critical` and were posted with colour `danger` and the
+  runbook link.
+- **Job inhibition:** after 5 min, `PrometheusTargetMissing` fired for three jobs. The server and
+  worker ones were `suppressed` by the specific alerts, and only the kube-state-metrics one was
+  posted.
+- **Grouping:** two test alerts with the same `alertname`/`component` arrived as one message,
+  `[FIRING:2]`.
+- **Severity routing:** the receivers were `slack-critical` (red), `slack-warning` (yellow) and
+  `slack-default` (no severity).
+- **Severity inhibition:** a warning with the same `component` as a firing critical alert was
+  `suppressed` and not posted.
+- **Silence:** `amtool silence add` suppressed the matching alert, and `silence expire` removed
+  the silence.
+- **Failed delivery** (stand-in stopped): Alertmanager logged `Notify attempt failed` with the URL
+  shown as `<redacted>`. The webhook never appeared in its logs.
+
+**Not verified:** delivery to a real Slack workspace, because no webhook was available. Follow
+[Test a notification](#test-a-notification-safe) after creating the Secret. Also not verified:
+Alertmanager in Kubernetes through Argo CD, and the Kubernetes-based alerts with real
+kube-state-metrics data (those are covered by the promtool unit tests).
 
 Not verified: the deployment on your own cluster (Prometheus, KSM and Grafana in Kubernetes through
 Argo CD; Prometheus and KSM were tested that way in Milestone 2), the Kubernetes panels with real

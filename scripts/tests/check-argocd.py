@@ -23,8 +23,10 @@ The observability Application and AppProject (Prometheus + kube-state-metrics) a
   * the rendered observability chart contains exactly Prometheus, kube-state-metrics and Grafana (no
     other monitoring component), Grafana's provisioned datasource and dashboards, its admin Secret
     reference and protected PVC, ClusterIP Services only, pinned images, a protected Prometheus PVC,
-    read-only kube-state-metrics RBAC without Secrets, bound only to its own ServiceAccount, and a
-    scrape configuration with the four expected jobs.
+    read-only kube-state-metrics RBAC without Secrets, bound only to its own ServiceAccount, a
+    scrape configuration with the five expected jobs, the alert rules mounted and loaded, and
+    Alertmanager wired to Prometheus, ClusterIP only, without a PVC, with the Slack webhook read
+    only from the hand-made Secret alertmanager-slack.
 
 Usage: check-argocd.py <rendered-sitepulse.yaml> <rendered-observability.yaml>
 Needs PyYAML. Never prints Secret contents (the charts contain none; it fails if one appears).
@@ -50,7 +52,8 @@ OBS_CHART_PATH = "infra/helm/observability"
 OBS_NAMESPACE = "observability"
 OBS_CLUSTER_KINDS = {("rbac.authorization.k8s.io", "ClusterRole"), ("rbac.authorization.k8s.io", "ClusterRoleBinding")}
 OBS_NAMESPACED_KINDS = {("", "ConfigMap"), ("", "PersistentVolumeClaim"), ("", "Service"), ("", "ServiceAccount"), ("apps", "Deployment")}
-# Everything the observability chart may render: Prometheus and kube-state-metrics, nothing else.
+# Everything the observability chart may render: Prometheus (with its alert rules), kube-state-metrics,
+# Grafana and Alertmanager, nothing else.
 OBS_EXPECTED = {
     "ConfigMap/prometheus-config",
     "PersistentVolumeClaim/prometheus-data",
@@ -67,11 +70,16 @@ OBS_EXPECTED = {
     "ConfigMap/grafana-datasources",
     "ConfigMap/grafana-dashboard-providers",
     "ConfigMap/grafana-dashboards",
+    "ConfigMap/prometheus-rules",
+    "ConfigMap/alertmanager-config",
+    "Service/alertmanager",
+    "Deployment/alertmanager",
 }
 OBS_IMAGES = {
     "prometheus": "quay.io/prometheus/prometheus",
     "kube-state-metrics": "registry.k8s.io/kube-state-metrics/kube-state-metrics",
     "grafana": "grafana/grafana",
+    "alertmanager": "quay.io/prometheus/alertmanager",
 }
 GRAFANA_DATASOURCE_UID = "sitepulse-prometheus"
 GRAFANA_DATASOURCE_URL = "http://prometheus.observability.svc.cluster.local:9090"
@@ -81,7 +89,11 @@ OBS_SCRAPE_TARGETS = {
     "sitepulse-server": "server.sitepulse.svc.cluster.local:3000",
     "sitepulse-worker": "worker-metrics.sitepulse.svc.cluster.local:9464",
     "kube-state-metrics": "kube-state-metrics.observability.svc.cluster.local:8080",
+    "alertmanager": "alertmanager.observability.svc.cluster.local:9093",
 }
+ALERTMANAGER_TARGET = "alertmanager.observability.svc.cluster.local:9093"
+SLACK_SECRET = ("alertmanager-slack", "webhook-url")
+SLACK_WEBHOOK_FILE = "/etc/alertmanager-secrets/slack-webhook-url"
 READ_ONLY_VERBS = {"get", "list", "watch"}
 
 WAVE = "argocd.argoproj.io/sync-wave"
@@ -251,7 +263,7 @@ def main():
 
 
 def check_observability(app, project, rendered):
-    print("\n# Observability (Prometheus + kube-state-metrics)")
+    print("\n# Observability (Prometheus, kube-state-metrics, Grafana, Alertmanager)")
 
     if app is None or project is None:
         check(False, "the observability Application and AppProject exist")
@@ -303,11 +315,11 @@ def check_observability(app, project, rendered):
 
     check(not any(d.get("kind") == "Secret" for d in rendered), "the observability chart renders no Secret")
     check(set(by_key) == OBS_EXPECTED,
-          "the observability chart renders exactly Prometheus, kube-state-metrics and Grafana: " + ", ".join(sorted(by_key)))
+          "the observability chart renders exactly Prometheus, kube-state-metrics, Grafana and Alertmanager: " + ", ".join(sorted(by_key)))
     check(rendered_kinds <= OBS_NAMESPACED_KINDS | OBS_CLUSTER_KINDS,
           "the observability AppProject allows every kind the chart renders")
 
-    for name in ("prometheus", "kube-state-metrics", "grafana"):
+    for name in ("prometheus", "kube-state-metrics", "grafana", "alertmanager"):
         service = (by_key.get(f"Service/{name}") or {}).get("spec") or {}
         check(service.get("type") == "ClusterIP" and not any("nodePort" in p for p in service.get("ports") or []),
               f"Service/{name} is ClusterIP only")
@@ -324,7 +336,7 @@ def check_observability(app, project, rendered):
         check(len(images) == 1 and images[0].startswith(repository + ":")
               and re.fullmatch(r"v?\d+\.\d+\.\d+", tag) is not None,
               f"Deployment/{name} runs the official image pinned to an exact release ({', '.join(images)})")
-    check(len(all_images) == 3, "no other containers run in the observability chart (" + ", ".join(all_images) + ")")
+    check(len(all_images) == 4, "no other containers run in the observability chart (" + ", ".join(all_images) + ")")
 
     pvc = by_key.get("PersistentVolumeClaim/prometheus-data") or {}
     pvc_options = set(annotations(pvc).get(SYNC_OPTIONS, "").split(","))
@@ -341,6 +353,7 @@ def check_observability(app, project, rendered):
           "Prometheus Pod template has a config checksum (config changes roll the Pod)")
 
     check_grafana(by_key)
+    check_alerting(by_key)
 
     # Scrape configuration.
     config = yaml.safe_load(((by_key.get("ConfigMap/prometheus-config") or {}).get("data") or {}).get("prometheus.yml") or "{}")
@@ -448,6 +461,90 @@ def check_grafana(by_key):
           "every dashboard JSON in Git is rendered into grafana-dashboards: " + ", ".join(sorted(rendered)))
     check(all(rendered.get(name, "").strip() == body.strip() for name, body in in_git.items()),
           "rendered dashboards are identical to the files in Git")
+
+
+def check_alerting(by_key):
+    # --- Prometheus: rules mounted and loaded, alerts sent to Alertmanager -----------------
+    config = yaml.safe_load(((by_key.get("ConfigMap/prometheus-config") or {}).get("data") or {}).get("prometheus.yml") or "{}")
+    prom = ((by_key.get("Deployment/prometheus") or {}).get("spec") or {}).get("template") or {}
+    prom_pod = prom.get("spec") or {}
+    prom_mounts = {m.get("name"): m.get("mountPath") for m in ((prom_pod.get("containers") or [{}])[0]).get("volumeMounts") or []}
+    prom_volumes = {v.get("name"): (v.get("configMap") or {}).get("name") for v in prom_pod.get("volumes") or []}
+    rules_mount = next((prom_mounts[n] for n, cm in prom_volumes.items() if cm == "prometheus-rules" and n in prom_mounts), None)
+    check(bool(rules_mount) and config.get("rule_files") == [f"{rules_mount}/*.yml"],
+          f"Prometheus mounts prometheus-rules and loads it through rule_files ({config.get('rule_files')})")
+    check("checksum/rules" in ((prom.get("metadata") or {}).get("annotations") or {}),
+          "Prometheus Pod template has a rules checksum (rule changes roll the Pod)")
+    targets = [t for am in (config.get("alerting") or {}).get("alertmanagers") or []
+               for sc in am.get("static_configs") or [] for t in sc.get("targets") or []]
+    check(targets == [ALERTMANAGER_TARGET], f"Prometheus sends alerts only to {ALERTMANAGER_TARGET}")
+
+    rendered_rules = ((by_key.get("ConfigMap/prometheus-rules") or {}).get("data")) or {}
+    in_git = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / OBS_CHART_PATH / "rules").glob("*.yml"))}
+    check(bool(in_git) and set(rendered_rules) == set(in_git)
+          and all(rendered_rules[n].strip() == body.strip() for n, body in in_git.items()),
+          "every rule file in Git is rendered unchanged into prometheus-rules: " + ", ".join(sorted(rendered_rules)))
+
+    # --- Alertmanager ----------------------------------------------------------------------
+    rendered_config = ((by_key.get("ConfigMap/alertmanager-config") or {}).get("data") or {}).get("alertmanager.yml", "")
+    git_config = (ROOT / OBS_CHART_PATH / "alertmanager" / "alertmanager.yml").read_text(encoding="utf-8")
+    check(bool(rendered_config) and rendered_config.strip() == git_config.strip(),
+          "alertmanager-config is alertmanager/alertmanager.yml from Git, unchanged")
+    am_config = yaml.safe_load(rendered_config or "{}") or {}
+    slack = [s for r in am_config.get("receivers") or [] for s in r.get("slack_configs") or []]
+    check(bool(slack) and all(s.get("api_url_file") == SLACK_WEBHOOK_FILE and "api_url" not in s for s in slack),
+          f"Alertmanager reads the Slack webhook only from {SLACK_WEBHOOK_FILE}, never inline")
+
+    template = ((by_key.get("Deployment/alertmanager") or {}).get("spec") or {}).get("template") or {}
+    spec = (by_key.get("Deployment/alertmanager") or {}).get("spec") or {}
+    pod = template.get("spec") or {}
+    container = (pod.get("containers") or [{}])[0]
+    security = pod.get("securityContext") or {}
+    csecurity = container.get("securityContext") or {}
+    args = container.get("args") or []
+    mounts = {m.get("name"): m for m in container.get("volumeMounts") or []}
+    volumes = {v.get("name"): v for v in pod.get("volumes") or []}
+
+    check(spec.get("replicas") == 1 and (spec.get("strategy") or {}).get("type") == "Recreate"
+          and "--cluster.listen-address=" in args,
+          "Alertmanager is one unclustered replica, replaced with Recreate (never two notifying at once)")
+    check(pod.get("automountServiceAccountToken") is False and "serviceAccountName" not in pod,
+          "Alertmanager mounts no ServiceAccount token and uses no dedicated ServiceAccount")
+    check(security.get("runAsNonRoot") is True and security.get("runAsUser") == 65534
+          and (security.get("seccompProfile") or {}).get("type") == "RuntimeDefault",
+          "Alertmanager runs as non-root uid 65534 with the RuntimeDefault seccomp profile")
+    check(csecurity.get("allowPrivilegeEscalation") is False and csecurity.get("readOnlyRootFilesystem") is True
+          and (csecurity.get("capabilities") or {}).get("drop") == ["ALL"],
+          "Alertmanager has a read-only root filesystem, no privilege escalation and no capabilities")
+    check(all(k in container for k in ("readinessProbe", "livenessProbe", "resources")),
+          "Alertmanager has readiness and liveness probes and resource requests/limits")
+    check("checksum/config" in ((template.get("metadata") or {}).get("annotations") or {}),
+          "Alertmanager Pod template has a config checksum (config changes roll the Pod)")
+    check(not any("persistentVolumeClaim" in v for v in volumes.values())
+          and "emptyDir" in (volumes.get("data") or {}),
+          "Alertmanager uses an emptyDir for its data, no PVC")
+    check("--config.file=" + (mounts.get("config") or {}).get("mountPath", "?") + "/alertmanager.yml" in args
+          and ((volumes.get("config") or {}).get("configMap") or {}).get("name") == "alertmanager-config",
+          "Alertmanager loads alertmanager.yml from the alertmanager-config ConfigMap")
+
+    secret = (volumes.get("slack-webhook") or {}).get("secret") or {}
+    items = secret.get("items") or []
+    mount = mounts.get("slack-webhook") or {}
+    mounted_file = f"{mount.get('mountPath')}/{items[0].get('path')}" if len(items) == 1 else None
+    check(secret.get("secretName") == SLACK_SECRET[0] and len(items) == 1 and items[0].get("key") == SLACK_SECRET[1],
+          f"Alertmanager mounts only key {SLACK_SECRET[1]} of the hand-made Secret {SLACK_SECRET[0]}")
+    check(secret.get("optional") is not True, "the Slack Secret is required (no silent start without notifications)")
+    check(mount.get("readOnly") is True and mounted_file == SLACK_WEBHOOK_FILE,
+          f"the Secret is mounted read-only exactly where api_url_file reads it ({mounted_file})")
+    check(not any(e.get("valueFrom", {}).get("secretKeyRef") or "SLACK" in (e.get("name") or "").upper()
+                  for e in container.get("env") or []),
+          "the webhook is not passed through environment variables (it could leak in `kubectl describe` or crash dumps)")
+
+    # Not exposed: nothing but ClusterIP Services and no Ingress / Route kinds at all.
+    exposed = sorted(k for k, d in by_key.items()
+                     if d.get("kind") in ("Ingress", "Gateway", "HTTPRoute")
+                     or (d.get("kind") == "Service" and (d.get("spec") or {}).get("type", "ClusterIP") != "ClusterIP"))
+    check(not exposed, "nothing in the observability chart is exposed outside the cluster" + (f" ({', '.join(exposed)})" if exposed else ""))
 
 
 if __name__ == "__main__":

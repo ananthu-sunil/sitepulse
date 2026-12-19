@@ -1,0 +1,339 @@
+# Unit tests for infra/helm/observability/rules/sitepulse-alerts.yml, run by
+#   promtool test rules scripts/tests/prometheus/sitepulse-alerts.test.yml
+# (CI uses the promtool of the pinned Prometheus image.) Every alert is tested firing with its exact
+# labels and rendered annotations, plus the cases that must NOT fire: still inside the "for"
+# duration, idle (0/0), too little traffic, fresh start (timestamp 0) and a healthy system.
+# Series are sampled every 15 s, like the real scrape interval. Test time starts at Unix time 0.
+rule_files:
+  - ../../../infra/helm/observability/rules/sitepulse-alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # --- API down: critical after 2 min; the generic PrometheusTargetMissing after 5 min (both fire
+  # in Prometheus; Alertmanager's inhibition sends only SitePulseAPIDown). ---------------------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SitePulseAPIDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SitePulseAPIDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: api
+              job: sitepulse-server
+              instance: server.sitepulse.svc.cluster.local:3000
+            exp_annotations:
+              summary: "The SitePulse API is down"
+              description: "Prometheus has not been able to scrape the API server (server.sitepulse.svc.cluster.local:3000) for more than 2 minutes. The API is most likely unavailable to users."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseapidown"
+      - eval_time: 3m
+        alertname: PrometheusTargetMissing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrometheusTargetMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: prometheus
+              job: sitepulse-server
+              instance: server.sitepulse.svc.cluster.local:3000
+            exp_annotations:
+              summary: "Prometheus cannot scrape sitepulse-server"
+              description: "The scrape target server.sitepulse.svc.cluster.local:3000 (job sitepulse-server) has been unreachable for more than 5 minutes. Its metrics, and every alert based on them, are missing."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#prometheustargetmissing"
+
+  # --- Worker metrics down: critical after 3 min. The heartbeat alert must stay quiet (no double
+  # alert for one problem). -------------------------------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SitePulseWorkerMetricsDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SitePulseWorkerMetricsDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: worker
+              job: sitepulse-worker
+              instance: worker-metrics.sitepulse.svc.cluster.local:9464
+            exp_annotations:
+              summary: "The SitePulse worker metrics endpoint is down"
+              description: "Prometheus has not been able to scrape the worker (worker-metrics.sitepulse.svc.cluster.local:9464) for more than 3 minutes. The worker is probably not running, so websites are not being scanned, and the worker alerts cannot be evaluated."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkermetricsdown"
+      - eval_time: 4m
+        alertname: SitePulseWorkerHeartbeatMissing
+        exp_alerts: []
+
+  # --- Heartbeat stale while the endpoint answers (the timestamp stays at 0). ------------------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '1x40'
+      - series: 'sitepulse_worker_last_heartbeat_timestamp_seconds{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SitePulseWorkerHeartbeatMissing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SitePulseWorkerHeartbeatMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: worker
+              job: sitepulse-worker
+              instance: worker-metrics.sitepulse.svc.cluster.local:9464
+            exp_annotations: &heartbeat_annotations
+              summary: "The SitePulse worker heartbeat is stale or missing"
+              description: "The worker metrics endpoint answers, but its heartbeat timestamp has been older than 2 minutes or missing for more than 2 minutes. The worker process is stuck or not instrumented."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkerheartbeatmissing"
+
+  # --- Heartbeat missing while the endpoint answers (an image without the heartbeat). ----------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SitePulseWorkerHeartbeatMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: worker
+              job: sitepulse-worker
+            exp_annotations: *heartbeat_annotations
+
+  # --- No successful scan for 10 min (+5 min "for"); a worker that never succeeded since its
+  # start (timestamp 0) is left to the failure-rate alert. ------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_worker_last_successful_scan_timestamp_seconds{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '60x80'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SitePulseWorkerScanStalled
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: SitePulseWorkerScanStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: worker
+              job: sitepulse-worker
+              instance: worker-metrics.sitepulse.svc.cluster.local:9464
+            exp_annotations:
+              summary: "The SitePulse worker has not completed a successful scan recently"
+              description: "The last successful scan was 16m 0s ago (threshold 10 minutes). Websites are not being checked. If every target was deliberately deactivated, silence this alert."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkerscanstalled"
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_worker_last_successful_scan_timestamp_seconds{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: SitePulseWorkerScanStalled
+        exp_alerts: []
+
+  # --- Scan failures: 30 % fail (fires); 100 % fail but too few scans (quiet). ----------------
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="failure"}'
+        values: '0+3x80'
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="success"}'
+        values: '0+7x80'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SitePulseHighScanFailureRate
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SitePulseHighScanFailureRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: "Too many SitePulse scans fail"
+              description: "30% of scans failed over the last 10 minutes (threshold 20 %), for more than 10 minutes."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighscanfailurerate"
+  # Every scan fails, but there is only one scan every 2 minutes (about 5 in 10 minutes).
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="failure"}'
+        values: '0x7 1x7 2x7 3x7 4x7 5x7 6x7 7x7 8x7 9x7'
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="success"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SitePulseHighScanFailureRate
+        exp_alerts: []
+
+  # --- API errors: 20 % 5xx (fires); 100 % 5xx at one request per 2 minutes (too little
+  # traffic, quiet); no traffic at all, 0/0 (quiet). ------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="500"}'
+        values: '0+2x80'
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200"}'
+        values: '0+8x80'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SitePulseHighAPIErrorRate
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SitePulseHighAPIErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: api
+            exp_annotations:
+              summary: "The SitePulse API returns too many server errors"
+              description: "20% of API responses were 5xx over the last 5 minutes (threshold 5 %), for more than 10 minutes."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighapierrorrate"
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="500"}'
+        values: '0x7 1x7 2x7 3x7 4x7 5x7 6x7 7x7 8x7 9x7'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: SitePulseHighAPIErrorRate
+        exp_alerts: []
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="500"}'
+        values: '0x80'
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SitePulseHighAPIErrorRate
+        exp_alerts: []
+
+  # --- API latency: every request takes 1-2 s, p95 = 1.95 s (fires); the same on unmatched
+  # routes only (scanner 404s, excluded, quiet). ----------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200", le="1"}'
+        values: '0x80'
+      - series: 'sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200", le="2"}'
+        values: '0+10x80'
+      - series: 'sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200", le="+Inf"}'
+        values: '0+10x80'
+      - series: 'sitepulse_http_request_duration_seconds_count{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/targets", status_code="200"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SitePulseHighAPILatency
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SitePulseHighAPILatency
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: api
+            exp_annotations:
+              summary: "The SitePulse API is slow"
+              description: "The 95th percentile API response time has been 1.95s (threshold 1s) for more than 10 minutes."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighapilatency"
+  - interval: 15s
+    input_series:
+      - series: 'sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="unmatched", status_code="404", le="1"}'
+        values: '0x80'
+      - series: 'sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="unmatched", status_code="404", le="+Inf"}'
+        values: '0+10x80'
+      - series: 'sitepulse_http_request_duration_seconds_count{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="unmatched", status_code="404"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SitePulseHighAPILatency
+        exp_alerts: []
+
+  # --- Deployment missing replicas for more than 10 min; a deployment scaled to 0 is quiet. ----
+  - interval: 15s
+    input_series:
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", deployment="server"}'
+        values: '1x80'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", deployment="server"}'
+        values: '0x80'
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", deployment="client"}'
+        values: '0x80'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", deployment="client"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SitePulseDeploymentReplicasUnavailable
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: SitePulseDeploymentReplicasUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              job: kube-state-metrics
+              instance: kube-state-metrics.observability.svc.cluster.local:8080
+              namespace: sitepulse
+              deployment: server
+            exp_annotations:
+              summary: "Deployment sitepulse/server is missing replicas"
+              description: "1 desired replica(s) of sitepulse/server have not been available for more than 10 minutes."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsedeploymentreplicasunavailable"
+
+  # --- Restarts: one restart every 2 minutes (fires); a single restart (quiet). ----------------
+  - interval: 15s
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", pod="worker-6d9f7c9b8d-x2x4q", container="worker"}'
+        values: '0x7 1x7 2x7 3x7 4x7 5x7 6x7 7x7 8x7 9x7'
+      - series: 'kube_pod_container_status_restarts_total{job="kube-state-metrics", instance="kube-state-metrics.observability.svc.cluster.local:8080", namespace="sitepulse", pod="server-7f8d6c5b4a-k9m2p", container="server"}'
+        values: '0x7 1x72'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: SitePulseContainerRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              job: kube-state-metrics
+              instance: kube-state-metrics.observability.svc.cluster.local:8080
+              namespace: sitepulse
+              pod: worker-6d9f7c9b8d-x2x4q
+              container: worker
+            exp_annotations:
+              summary: "Container worker in sitepulse/worker-6d9f7c9b8d-x2x4q keeps restarting"
+              description: "The container restarted about 8 times in the last 15 minutes."
+              runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsecontainerrestarting"
+
+  # --- A healthy system: every target up, fresh heartbeat, successful scans, no errors. Nothing
+  # fires. --------------------------------------------------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000"}'
+        values: '1x80'
+      - series: 'up{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '1x80'
+      - series: 'sitepulse_worker_last_heartbeat_timestamp_seconds{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '0+15x80'
+      - series: 'sitepulse_worker_last_successful_scan_timestamp_seconds{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464"}'
+        values: '0+15x80'
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="failure"}'
+        values: '0x80'
+      - series: 'sitepulse_scans_total{job="sitepulse-worker", instance="worker-metrics.sitepulse.svc.cluster.local:9464", outcome="success"}'
+        values: '0+3x80'
+      - series: 'sitepulse_http_requests_total{job="sitepulse-server", instance="server.sitepulse.svc.cluster.local:3000", method="GET", route="/health", status_code="200"}'
+        values: '0+2x80'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: PrometheusTargetMissing, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseAPIDown, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseWorkerMetricsDown, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseWorkerHeartbeatMissing, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseWorkerScanStalled, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseHighScanFailureRate, exp_alerts: []}
+      - {eval_time: 20m, alertname: SitePulseHighAPIErrorRate, exp_alerts: []}

@@ -1,0 +1,15 @@
+{{- $p := .Values.prometheus -}}
+{{- if not (.Files.Glob "rules/*.yml") }}{{ fail "the chart has no alert rules in rules/*.yml" }}{{ end -}}
+# Alert rules: every rules/*.yml file of the chart, unchanged (native Prometheus rule files, no
+# PrometheusRule CRD). Mounted into Prometheus at {{ $p.rulesPath }} and loaded by rule_files.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-rules
+  labels:
+    {{- include "observability.componentLabels" (dict "root" . "name" "prometheus" "version" $p.image.tag) | nindent 4 }}
+data:
+  {{- range $path, $_ := .Files.Glob "rules/*.yml" }}
+  {{ base $path }}: |-
+    {{- $.Files.Get $path | nindent 4 }}
+  {{- end }}
