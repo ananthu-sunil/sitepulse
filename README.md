@@ -613,7 +613,7 @@ how fast, and since when*, cheaply and continuously.
 Without them, SitePulse cannot answer basic operational questions: is the API getting slower? Is
 the worker still scanning, or did it hang? How many scans are failing? This milestone adds the
 metrics in the application. Prometheus, which collects them on the Kind cluster, is described in
-[Kubernetes Observability](#kubernetes-observability-prometheus-and-kube-state-metrics).
+[Kubernetes Observability](#kubernetes-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 
 ## How it works
 
@@ -709,7 +709,8 @@ It answers a different question from the scan timestamps:
 
 So "heartbeat old" means the process is not functioning, and "heartbeat fresh, last scan old while
 targets exist" means the scan loop is stuck. The age is computed in PromQL, for example
-`time() - sitepulse_worker_last_heartbeat_timestamp_seconds > 60`. Alerts come in a later milestone.
+`time() - sitepulse_worker_last_heartbeat_timestamp_seconds > 60`. The alert rules built on these
+metrics are described in [Kubernetes Observability](#kubernetes-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 
 ## Bounded label cardinality
 
@@ -794,7 +795,7 @@ $m | Select-String '^sitepulse_scans_total|^sitepulse_worker_'
 ```
 
 On the Kind cluster, Prometheus scrapes both endpoints continuously; see
-[Kubernetes Observability](#kubernetes-observability-prometheus-and-kube-state-metrics).
+[Kubernetes Observability](#kubernetes-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 
 ## Tests
 
@@ -831,7 +832,7 @@ On the Kind cluster, Prometheus scrapes both endpoints continuously; see
 
 ---
 
-# Kubernetes Observability (Prometheus, kube-state-metrics and Grafana)
+# Kubernetes Observability (Prometheus, kube-state-metrics, Grafana and Alertmanager)
 
 On the local Kind cluster, a second Argo CD Application, `sitepulse-observability`, deploys
 `infra/helm/observability` into the namespace `observability`:
@@ -843,7 +844,7 @@ On the local Kind cluster, a second Argo CD Application, `sitepulse-observabilit
   restarts, desired vs. available replicas, nodes. It does not measure CPU or memory. It reads the
   API with a dedicated ServiceAccount and a read-only ClusterRole (`list`/`watch` on eight resource
   types, **no Secrets**).
-- **Grafana** (13.4.0) shows the dashboard **"SitePulse â€” Application & Infrastructure Overview"**:
+- **Grafana** (13.4.0) shows the dashboard **"SitePulse — Application & Infrastructure Overview"**:
   - API rate, 5xx ratio and latency percentiles;
   - worker heartbeat vs. last-successful-scan age, so a worker that is alive is told apart from one
     that is actually scanning;
@@ -852,23 +853,33 @@ On the local Kind cluster, a second Argo CD Application, `sitepulse-observabilit
 
   The datasource and the dashboard are provisioned from files in Git (`dashboards/*.json`), never
   built in the UI. The admin password comes from a hand-made Secret `grafana-admin`.
+- **Alerting: Prometheus → Alertmanager → Slack.** Prometheus evaluates ten native alert rules
+  (`rules/sitepulse-alerts.yml`: API down, worker down, heartbeat missing, scans stalled, error
+  rate, latency, scan failures, missing replicas, restarts, missing targets). **Alertmanager**
+  (v0.35.1) groups, deduplicates and inhibits them, then routes them by severity (`critical` or
+  `warning`) to a dedicated Slack channel through an incoming webhook. The webhook URL exists only
+  in the hand-made Secret `alertmanager-slack`, mounted as a file. It is never in Git, Helm values
+  or a ConfigMap.
 ```text
 Argo CD -- sitepulse ---------------> namespace sitepulse:      server :3000, worker-metrics :9464
         `- sitepulse-observability -> namespace observability:  prometheus :9090 -- scrapes --+
                                                                 kube-state-metrics :8080 <----+
+                                                                prometheus -- alerts --> alertmanager :9093 --> Slack
 ```
 
 Everything is ClusterIP. Open the UI with
 `kubectl port-forward -n observability svc/prometheus 9090:9090` and <http://localhost:9090>.
 Grafana: `kubectl port-forward -n observability svc/grafana 3000:3000`, then <http://localhost:3000> (user
-`admin`, password from the `grafana-admin` Secret).
+`admin`, password from the `grafana-admin` Secret). Alertmanager:
+`kubectl port-forward -n observability svc/alertmanager 9093:9093`, then <http://localhost:9093>.
 The separate AppProject `sitepulse-observability` is the only one that may create cluster-scoped
 resources, and only ClusterRoles and ClusterRoleBindings. The `sitepulse` project still allows none.
 The namespace is created by hand before the first sync.
 
 Details, setup, PromQL and troubleshooting: [`infra/helm/observability/README.md`](infra/helm/observability/README.md).
-Argo CD side: [`infra/argocd/README.md`](infra/argocd/README.md#15-observability-prometheus-and-kube-state-metrics).
-Grafana, Alertmanager and alert rules are not part of this yet.
+Alerting, the Slack Secret, test notifications, silences and a runbook per alert:
+[`infra/helm/observability/README.md#alerting`](infra/helm/observability/README.md#alerting).
+Argo CD side: [`infra/argocd/README.md`](infra/argocd/README.md#15-observability-prometheus-kube-state-metrics-grafana-and-alertmanager).
 
 ---
 

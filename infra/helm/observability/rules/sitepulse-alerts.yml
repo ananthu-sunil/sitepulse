@@ -1,0 +1,186 @@
+# SitePulse alert rules: a native Prometheus rule file (no Prometheus Operator, no PrometheusRule
+# CRD). The chart ships every rules/*.yml as the ConfigMap prometheus-rules, Prometheus loads
+# them through rule_files in prometheus.yml and sends firing alerts to Alertmanager.
+#
+# Conventions, enforced by scripts/tests/check-alerting.py:
+#   * labels.severity is "critical" (act now: SitePulse is down or blind) or "warning" (degraded,
+#     look during working hours). Alertmanager routes on it.
+#   * labels.component groups the alerts of one part of the system (api, worker, kubernetes,
+#     prometheus). A critical alert suppresses the warnings of the same component (inhibition).
+#   * annotations.summary, description and runbook_url (a section of the observability README).
+#   * Only metrics that really exist: the SitePulse metrics in server/src/metrics and
+#     worker/src/metrics, kube-state-metrics, and Prometheus' own `up`.
+#   * Ratios are only evaluated with enough traffic (no alert on 1 failed request out of 1), and a
+#     0/0 division gives NaN, which never compares true, so idle periods never fire.
+#
+# Behaviour is unit-tested with promtool: scripts/tests/prometheus/sitepulse-alerts.test.yml.
+groups:
+  - name: sitepulse-infrastructure
+    rules:
+      # Any scrape target, including Prometheus itself, kube-state-metrics and Alertmanager.
+      # For the API and the worker, the dedicated critical alerts below replace it (inhibition).
+      - alert: PrometheusTargetMissing
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: prometheus
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }}"
+          description: "The scrape target {{ $labels.instance }} (job {{ $labels.job }}) has been unreachable for more than 5 minutes. Its metrics, and every alert based on them, are missing."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#prometheustargetmissing"
+
+      # The API server Service has no ready Pod, or the server does not answer /metrics.
+      - alert: SitePulseAPIDown
+        expr: up{job="sitepulse-server"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "The SitePulse API is down"
+          description: "Prometheus has not been able to scrape the API server ({{ $labels.instance }}) for more than 2 minutes. The API is most likely unavailable to users."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseapidown"
+
+      # The worker's metrics Service has no ready Pod, or the worker does not answer /metrics.
+      - alert: SitePulseWorkerMetricsDown
+        expr: up{job="sitepulse-worker"} == 0
+        for: 3m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "The SitePulse worker metrics endpoint is down"
+          description: "Prometheus has not been able to scrape the worker ({{ $labels.instance }}) for more than 3 minutes. The worker is probably not running, so websites are not being scanned, and the worker alerts cannot be evaluated."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkermetricsdown"
+
+      # Fewer available replicas than desired, for longer than a normal rollout or a slow start
+      # (image pull, wait-for-migrations init containers). Scaling to 0 is not an alert.
+      - alert: SitePulseDeploymentReplicasUnavailable
+        expr: |
+          (
+            kube_deployment_spec_replicas{namespace="sitepulse"}
+            -
+            kube_deployment_status_replicas_available{namespace="sitepulse"}
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: kubernetes
+        annotations:
+          summary: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }} is missing replicas"
+          description: "{{ $value }} desired replica(s) of {{ $labels.namespace }}/{{ $labels.deployment }} have not been available for more than 10 minutes."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsedeploymentreplicasunavailable"
+
+      # 3 or more restarts in 15 minutes: a crash loop, not a single restart after a node or
+      # dependency hiccup. Covers the application and the observability stack.
+      - alert: SitePulseContainerRestarting
+        expr: increase(kube_pod_container_status_restarts_total{namespace=~"sitepulse|observability"}[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: kubernetes
+        annotations:
+          summary: "Container {{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} keeps restarting"
+          description: "The container restarted about {{ $value | printf \"%.0f\" }} times in the last 15 minutes."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsecontainerrestarting"
+
+  - name: sitepulse-application
+    rules:
+      # More than 5 % of API responses are 5xx, with at least 20 requests in 5 minutes. Includes
+      # the Kubernetes probes on /health, which answer 5xx when the database is unreachable.
+      - alert: SitePulseHighAPIErrorRate
+        expr: |
+          (
+            sum(rate(sitepulse_http_requests_total{job="sitepulse-server", status_code=~"5.."}[5m]))
+            /
+            sum(rate(sitepulse_http_requests_total{job="sitepulse-server"}[5m]))
+          ) > 0.05
+          and
+          sum(increase(sitepulse_http_requests_total{job="sitepulse-server"}[5m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "The SitePulse API returns too many server errors"
+          description: "{{ $value | humanizePercentage }} of API responses were 5xx over the last 5 minutes (threshold 5 %), for more than 10 minutes."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighapierrorrate"
+
+      # p95 above 1 s (a histogram bucket boundary, so the estimate is exact at the threshold),
+      # with at least 20 requests in 5 minutes. Unmatched routes (404s of scanners) are excluded.
+      - alert: SitePulseHighAPILatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(sitepulse_http_request_duration_seconds_bucket{job="sitepulse-server", route!="unmatched"}[5m]))
+          ) > 1
+          and
+          sum(increase(sitepulse_http_request_duration_seconds_count{job="sitepulse-server", route!="unmatched"}[5m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "The SitePulse API is slow"
+          description: "The 95th percentile API response time has been {{ $value | humanizeDuration }} (threshold 1s) for more than 10 minutes."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighapilatency"
+
+      # The heartbeat is refreshed every 5 s, independently of scanning. Stale (older than 2 min)
+      # or missing while the worker's metrics endpoint itself answers: the process is alive but
+      # wedged, or runs an image without the heartbeat. When the endpoint is down,
+      # SitePulseWorkerMetricsDown fires instead (no double alert).
+      - alert: SitePulseWorkerHeartbeatMissing
+        expr: |
+          (time() - sitepulse_worker_last_heartbeat_timestamp_seconds{job="sitepulse-worker"}) > 120
+          or
+          (
+            absent(sitepulse_worker_last_heartbeat_timestamp_seconds{job="sitepulse-worker"})
+            and on()
+            (up{job="sitepulse-worker"} == 1)
+          )
+        for: 2m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "The SitePulse worker heartbeat is stale or missing"
+          description: "The worker metrics endpoint answers, but its heartbeat timestamp has been older than 2 minutes or missing for more than 2 minutes. The worker process is stuck or not instrumented."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkerheartbeatmissing"
+
+      # Every active target is scanned in each 5 s cycle, so a working worker records a successful
+      # scan every few seconds. 0 means "no success since the worker started": that is ignored
+      # here (fresh start, or no targets) and covered by SitePulseHighScanFailureRate.
+      - alert: SitePulseWorkerScanStalled
+        expr: |
+          (time() - sitepulse_worker_last_successful_scan_timestamp_seconds{job="sitepulse-worker"}) > 600
+          and
+          sitepulse_worker_last_successful_scan_timestamp_seconds{job="sitepulse-worker"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "The SitePulse worker has not completed a successful scan recently"
+          description: "The last successful scan was {{ $value | humanizeDuration }} ago (threshold 10 minutes). Websites are not being checked. If every target was deliberately deactivated, silence this alert."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulseworkerscanstalled"
+
+      # More than 20 % of scans fail (performScan threw: database error, target removed during the
+      # scan, ...), with at least 10 scans in 10 minutes. A website that is DOWN is a successful
+      # scan with a "down" result, not a failure.
+      - alert: SitePulseHighScanFailureRate
+        expr: |
+          (
+            sum(rate(sitepulse_scans_total{job="sitepulse-worker", outcome="failure"}[10m]))
+            /
+            sum(rate(sitepulse_scans_total{job="sitepulse-worker"}[10m]))
+          ) > 0.2
+          and
+          sum(increase(sitepulse_scans_total{job="sitepulse-worker"}[10m])) >= 10
+        for: 10m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "Too many SitePulse scans fail"
+          description: "{{ $value | humanizePercentage }} of scans failed over the last 10 minutes (threshold 20 %), for more than 10 minutes."
+          runbook_url: "https://github.com/ananthu-sunil/sitepulse/blob/main/infra/helm/observability/README.md#sitepulsehighscanfailurerate"

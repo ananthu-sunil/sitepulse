@@ -1,6 +1,7 @@
 {{- $p := .Values.prometheus -}}
 {{- $labels := dict "root" . "name" "prometheus" "version" $p.image.tag -}}
-# Prometheus: scrapes the four targets in prometheus-configmap.yaml and keeps the time series on a
+# Prometheus: scrapes the targets in prometheus-configmap.yaml, evaluates the alert rules in
+# prometheus-rules.yaml (sending firing alerts to Alertmanager) and keeps the time series on a
 # PersistentVolumeClaim. It does not talk to the Kubernetes API (static targets only), so it gets
 # no ServiceAccount token.
 apiVersion: v1
@@ -61,6 +62,8 @@ spec:
       annotations:
         # A change to prometheus.yml changes this hash and so rolls the Pod.
         checksum/config: {{ include (print $.Template.BasePath "/prometheus-configmap.yaml") . | sha256sum }}
+        # Same for the alert rules.
+        checksum/rules: {{ include (print $.Template.BasePath "/prometheus-rules.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -81,6 +84,7 @@ spec:
             - --storage.tsdb.retention.time={{ $p.retention }}
             - --storage.tsdb.retention.size={{ $p.retentionSize }}
             - --web.listen-address=:{{ $p.service.port }}
+            - --web.external-url={{ $p.externalUrl }}
           ports:
             - name: http
               containerPort: {{ $p.service.port }}
@@ -99,12 +103,18 @@ spec:
             - name: config
               mountPath: /etc/prometheus
               readOnly: true
+            - name: rules
+              mountPath: {{ $p.rulesPath }}
+              readOnly: true
             - name: data
               mountPath: /prometheus
       volumes:
         - name: config
           configMap:
             name: prometheus-config
+        - name: rules
+          configMap:
+            name: prometheus-rules
         - name: data
           persistentVolumeClaim:
             claimName: {{ $p.persistence.claimName }}

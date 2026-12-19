@@ -1,9 +1,9 @@
 apiVersion: v2
 name: observability
-description: Prometheus, kube-state-metrics and Grafana for the SitePulse local Kind cluster (no Alertmanager, no operator).
+description: Prometheus (with alert rules), Alertmanager, kube-state-metrics and Grafana for the SitePulse local Kind cluster (no operator).
 type: application
 # Version of the chart itself. Increase it when the templates or default values change.
-version: 0.2.0
+version: 0.3.0
 # Prometheus version deployed by default (informational; the image tag is in values.yaml).
 appVersion: "v3.13.7"
 kubeVersion: ">=1.30.0-0"
@@ -11,5 +11,6 @@ home: https://github.com/ananthu-sunil/sitepulse
 sources:
   - https://github.com/ananthu-sunil/sitepulse
   - https://github.com/prometheus/prometheus
+  - https://github.com/prometheus/alertmanager
   - https://github.com/kubernetes/kube-state-metrics
   - https://github.com/grafana/grafana

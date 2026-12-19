@@ -1,0 +1,77 @@
+# Alertmanager configuration (shipped as the ConfigMap alertmanager-config).
+#
+# It contains NO credential. The Slack incoming webhook URL is read at send time from a file,
+# api_url_file, which is the key "webhook-url" of the hand-made Secret "alertmanager-slack",
+# mounted read-only by templates/alertmanager.yaml. Never put the URL here or in values.yaml
+# (scripts/tests/check-alerting.py fails if a webhook URL appears anywhere in the repository).
+#
+# Flow: Prometheus evaluates the rules in rules/*.yml and sends firing alerts here. Alertmanager
+# deduplicates them, groups them, routes them by severity, suppresses redundant ones (inhibition)
+# and posts one Slack message per group.
+
+route:
+  # Fallback for anything without a known severity (for example a hand-made test alert).
+  receiver: slack-default
+  # One Slack message per alert name and component: three Pods of the same deployment
+  # restarting arrive as one message, not three.
+  group_by: [alertname, component]
+  # Wait for related alerts before the first message of a new group...
+  group_wait: 30s
+  # ...then report changes to that group (new or resolved alerts) at most every 5 minutes...
+  group_interval: 5m
+  # ...and remind about a group that is still firing, unchanged, every 4 hours.
+  repeat_interval: 4h
+  routes:
+    # Critical: SitePulse is down or blind. Faster first message, hourly reminders.
+    - matchers: ['severity="critical"']
+      receiver: slack-critical
+      group_wait: 10s
+      repeat_interval: 1h
+    # Warning: degraded, not down. Default timings.
+    - matchers: ['severity="warning"']
+      receiver: slack-warning
+
+inhibit_rules:
+  # A critical alert silences the warnings of the same component while it fires: with the API
+  # down, its latency and error-rate warnings add nothing. Every rule sets "component".
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [component]
+  # The API and worker "down" alerts are the specific version of PrometheusTargetMissing for the
+  # same scrape job: send only the specific one.
+  - source_matchers: ['alertname=~"SitePulseAPIDown|SitePulseWorkerMetricsDown"']
+    target_matchers: ['alertname="PrometheusTargetMissing"']
+    equal: [job]
+
+# All three receivers post to the same dedicated channel through the same webhook (an incoming
+# webhook is bound to one channel when it is created); they differ in colour and title prefix.
+receivers:
+  - name: slack-critical
+    slack_configs:
+      - api_url_file: /etc/alertmanager-secrets/slack-webhook-url
+        channel: "#sitepulse-alerts"
+        send_resolved: true
+        color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+        title: &title '[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}{{ with .CommonLabels.severity }} ({{ . }}){{ end }}'
+        text: &text |-
+          {{ range .Alerts }}*{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          {{ if .Annotations.runbook_url }}Runbook: {{ .Annotations.runbook_url }}{{ end }}
+          {{ end }}
+  - name: slack-warning
+    slack_configs:
+      - api_url_file: /etc/alertmanager-secrets/slack-webhook-url
+        channel: "#sitepulse-alerts"
+        send_resolved: true
+        color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
+        title: *title
+        text: *text
+  - name: slack-default
+    slack_configs:
+      - api_url_file: /etc/alertmanager-secrets/slack-webhook-url
+        channel: "#sitepulse-alerts"
+        send_resolved: true
+        # Neutral blue (Slack's default would be red "danger" for anything firing).
+        color: '{{ if eq .Status "firing" }}#439FE0{{ else }}good{{ end }}'
+        title: *title
+        text: *text

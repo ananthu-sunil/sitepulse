@@ -1,0 +1,108 @@
+{{- $a := .Values.alertmanager -}}
+{{- $labels := dict "root" . "name" "alertmanager" "version" $a.image.tag -}}
+# Alertmanager: receives the alerts Prometheus fires, groups, deduplicates, inhibits and routes
+# them, and posts them to Slack. One replica, no clustering, no PersistentVolumeClaim: its only
+# state (silences and the notification log) is kept on an emptyDir, so it survives container
+# restarts but not a new Pod (see README.md, "Alertmanager storage").
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $a.service.name }}
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  # Internal only. Access from your machine: kubectl port-forward -n observability svc/alertmanager 9093:9093
+  type: ClusterIP
+  selector:
+    {{- include "observability.selectorLabels" $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $a.service.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  labels:
+    {{- include "observability.componentLabels" $labels | nindent 4 }}
+spec:
+  replicas: 1
+  # Two unclustered Alertmanagers side by side would both notify: stop the old Pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "observability.selectorLabels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "observability.componentLabels" $labels | nindent 8 }}
+      annotations:
+        # A change to alertmanager.yml changes this hash and so rolls the Pod.
+        checksum/config: {{ include (print $.Template.BasePath "/alertmanager-configmap.yaml") . | sha256sum }}
+    spec:
+      # Alertmanager never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        # The image's "nobody" user. fsGroup makes the Secret file and the data volume readable
+        # and writable for it.
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alertmanager
+          image: {{ include "observability.image" $a.image }}
+          imagePullPolicy: {{ $a.image.pullPolicy }}
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+            - --data.retention={{ $a.retention }}
+            - --web.listen-address=:{{ $a.service.port }}
+            # Used in the links of Slack messages; reachable through kubectl port-forward.
+            - --web.external-url={{ $a.externalUrl }}
+            # Single replica: no gossip port (9094) and no peer discovery.
+            - --cluster.listen-address=
+          ports:
+            - name: http
+              containerPort: {{ $a.service.port }}
+          readinessProbe:
+            {{- toYaml $a.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $a.livenessProbe | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $a.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+              readOnly: true
+            # The Slack webhook URL as a file, read through api_url_file in alertmanager.yml.
+            - name: slack-webhook
+              mountPath: /etc/alertmanager-secrets
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        # The hand-made Secret (never in Git, never managed by Argo CD). Not optional: without it
+        # the Pod waits in ContainerCreating instead of running without a way to notify.
+        - name: slack-webhook
+          secret:
+            secretName: {{ required "alertmanager.slack.existingSecret is required" $a.slack.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ required "alertmanager.slack.webhookUrlKey is required" $a.slack.webhookUrlKey }}
+                path: slack-webhook-url
+        - name: data
+          emptyDir:
+            sizeLimit: {{ $a.storage.sizeLimit }}
