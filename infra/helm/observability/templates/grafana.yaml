@@ -95,6 +95,9 @@ spec:
               value: "false"
             - name: GF_AUTH_ANONYMOUS_ENABLED
               value: "false"
+            # SitePulse uses Grafana's built-in Prometheus datasource; no downloaded plugins are needed.
+            - name: GF_PLUGINS_PREINSTALL_DISABLED
+              value: "true"
             # Offline, local cluster: no phoning home, no update checks.
             - name: GF_ANALYTICS_REPORTING_ENABLED
               value: "false"

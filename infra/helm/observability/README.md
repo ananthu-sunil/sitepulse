@@ -256,6 +256,12 @@ The fixed datasource uid is what makes this reproducible: every panel in the JSO
 `sitepulse-prometheus` instead of an ID that Grafana would generate. No sidecar, no download from
 grafana.com, no API calls.
 
+Grafana's default plugin preinstallation is disabled with `GF_PLUGINS_PREINSTALL_DISABLED=true`.
+The image otherwise attempts to download 21 default plugins from grafana.com at startup; those
+requests time out in SitePulse's cluster and delay startup. SitePulse uses only Grafana's built-in
+Prometheus datasource, so no separately installed plugins are required. This setting leaves the
+existing datasource and dashboard provisioning in place.
+
 **Changing a dashboard:** edit the JSON in Git and merge. The `checksum/provisioning` annotation
 changes, so Argo CD rolls the Pod and Grafana loads the new file. You can explore and use
 "Save as" in the UI, but the provisioned dashboard itself cannot be overwritten or deleted there:
