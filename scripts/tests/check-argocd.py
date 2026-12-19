@@ -415,6 +415,8 @@ def check_grafana(by_key):
     check((env.get("GF_AUTH_ANONYMOUS_ENABLED") or {}).get("value") == "false"
           and (env.get("GF_USERS_ALLOW_SIGN_UP") or {}).get("value") == "false",
           "Grafana disables anonymous access and sign-up")
+    check((env.get("GF_PLUGINS_PREINSTALL_DISABLED") or {}).get("value") == "true",
+          "Grafana disables default plugin preinstallation (SitePulse only needs the built-in Prometheus datasource)")
 
     def configmap(name, key):
         return ((by_key.get(f"ConfigMap/{name}") or {}).get("data") or {}).get(key)
