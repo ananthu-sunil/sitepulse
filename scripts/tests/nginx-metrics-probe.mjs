@@ -1,10 +1,12 @@
 // Request probe for check-nginx-metrics.sh. Runs inside the server image (Node.js 24, built-in
 // fetch) on the same Docker network as the client (nginx) and server containers.
 //
-// Proves three things:
+// Proves four things:
 //   1. The server's own /metrics endpoint still works when called directly (Prometheus path).
 //   2. No spelling of /api/metrics reaches it through nginx: nginx itself answers 404.
 //   3. Ordinary /api/ routes and the frontend are still served exactly as before.
+//   4. Client-side routes survive a refresh, hashed assets are cached, index.html is not, a
+//      missing asset is a 404, and the security headers (CSP, nosniff, DENY) are present.
 
 const CLIENT = process.env.CLIENT_URL ?? "http://client";
 const SERVER = process.env.SERVER_URL ?? "http://server:3000";
@@ -85,6 +87,39 @@ check(deepLink.status === 200 && deepLink.body.includes("<title>SitePulse</title
 // The SPA path "/metrics" (not under /api/) is not proxied at all and stays the frontend.
 const spaMetrics = await get(`${CLIENT}/metrics`);
 check(spaMetrics.status === 200 && !spaMetrics.body.includes("sitepulse_"), `/metrics on the client is the frontend, not server metrics (got ${spaMetrics.status})`);
+
+// 4. Frontend serving: client-side routes, caching and security headers.
+for (const route of ["/monitors", "/monitors/1", "/incidents", "/settings", "/some/unknown/route"]) {
+  const page = await get(`${CLIENT}${route}`);
+  check(page.status === 200 && page.body.includes('<div id="root">'), `${route} (a refresh on a client-side route) serves the application shell (got ${page.status})`);
+}
+
+const shell = await fetch(`${CLIENT}/monitors/1`);
+const shellHtml = await shell.text();
+const csp = shell.headers.get("content-security-policy") ?? "";
+check(csp.includes("default-src 'self'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-inline"),
+  `the shell has a strict Content-Security-Policy (${csp.slice(0, 60)}...)`);
+check(shell.headers.get("x-content-type-options") === "nosniff" && shell.headers.get("x-frame-options") === "DENY",
+  "the shell has X-Content-Type-Options and X-Frame-Options");
+check((shell.headers.get("cache-control") ?? "").includes("no-cache"), `the shell is revalidated on every load (Cache-Control: ${shell.headers.get("cache-control")})`);
+check(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(shellHtml) && !/<style/i.test(shellHtml), "the shell has no inline scripts or styles (the CSP would block them)");
+
+const asset = shellHtml.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+check(Boolean(asset), `the shell references a hashed JavaScript bundle (${asset})`);
+if (asset) {
+  const js = await fetch(`${CLIENT}${asset}`);
+  await js.text();
+  check(js.status === 200 && (js.headers.get("content-type") ?? "").includes("javascript"), `${asset} is served as JavaScript (got ${js.status} ${js.headers.get("content-type")})`);
+  check(/max-age=31536000/.test(js.headers.get("cache-control") ?? ""), `${asset} is cached for a year (Cache-Control: ${js.headers.get("cache-control")})`);
+  check(js.headers.get("x-content-type-options") === "nosniff", `${asset} keeps the security headers`);
+}
+
+const missing = await get(`${CLIENT}/assets/does-not-exist.js`);
+check(missing.status === 404 && !missing.body.includes('<div id="root">'), `a missing asset is a 404, not the application shell (got ${missing.status})`);
+
+const apiHeaders = await fetch(`${CLIENT}/api/health`);
+await apiHeaders.text();
+check(apiHeaders.headers.get("x-content-type-options") === "nosniff", "proxied API responses also carry the security headers");
 
 console.log(failures === 0 ? "\nAll nginx metrics checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

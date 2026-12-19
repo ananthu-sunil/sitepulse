@@ -60,6 +60,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Lint client
+        run: npm run lint --workspace=client
+
       - name: Run tests
         run: npm test
         env:
@@ -78,9 +81,10 @@ jobs:
         run: docker build -f docker/client/Dockerfile -t sitepulse-client:ci .
 
       # The server's Prometheus endpoint must stay internal: no spelling of /api/metrics may be
-      # proxied by the client's nginx, while /api/ routes and the frontend keep working. Uses the
+      # proxied by the client's nginx, while /api/ routes and the frontend keep working. Also checks
+      # client-side routes after a refresh, asset caching and the security headers (CSP). Uses the
       # two images built above on a private Docker network; no database and no host ports.
-      - name: Check that nginx does not expose the metrics endpoint
+      - name: Check the client's nginx (metrics blocked, SPA routes, caching, security headers)
         run: bash scripts/tests/check-nginx-metrics.sh sitepulse-server:ci sitepulse-client:ci
       - name: Check CloudWatch logging configuration
         run: bash scripts/tests/check-observability.sh
