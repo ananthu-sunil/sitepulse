@@ -76,6 +76,19 @@ SitePulse is organized as a small monorepo with separate application responsibil
 
 The shared backend package contains database access, scanning, migration, and health-related functionality used by both the server and worker.
 
+**[View the complete SitePulse architecture](ARCHITECTURE.md)**: diagrams and explanations of the application, CI/CD, AWS infrastructure, Kubernetes/GitOps and observability.
+
+The same images run in three independent environments:
+
+| Environment | Deployment | Database | Monitoring |
+|---|---|---|---|
+| Local development | Docker Compose (`compose.yml`) | PostgreSQL container | – |
+| AWS production | GitHub Actions → Amazon ECR → SSM Run Command → Docker Compose on one EC2 host | Amazon RDS for PostgreSQL (private subnets) | CloudWatch logs, alarms and dashboard → SNS email |
+| Local Kubernetes | Kind cluster, Helm charts synced from Git by Argo CD | PostgreSQL Deployment with a PVC | Prometheus, kube-state-metrics, Grafana, Alertmanager → Slack |
+
+The Kubernetes environment is not deployed by the pipeline and does not use ECR. Its Prometheus
+stack is separate from the CloudWatch monitoring of AWS production.
+
 ---
 
 ## Monorepo Structure
