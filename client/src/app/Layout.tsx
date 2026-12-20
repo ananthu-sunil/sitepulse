@@ -73,8 +73,7 @@ export function Layout() {
           <ApiStatus />
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
-            style={{ justifyContent: "flex-start", padding: 0 }}
+            className="btn btn-ghost btn-sm theme-toggle"
             onClick={() => setPreference(isDark ? "light" : "dark")}
           >
             <Icon name={isDark ? "sun" : "moon"} size={14} />
@@ -96,7 +95,7 @@ export function Layout() {
           >
             <Icon name={open ? "close" : "menu"} size={18} />
           </button>
-          <Link className="brand" to="/" style={{ padding: 0 }}>
+          <Link className="brand brand-compact" to="/">
             <Logo />
             <span>SitePulse</span>
           </Link>

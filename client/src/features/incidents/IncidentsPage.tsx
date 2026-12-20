@@ -36,7 +36,7 @@ export function IncidentsPage() {
           {loading || (!data && !error) ? <SkeletonRows rows={3} label="Loading monitors" /> : null}
           {!data && error ? <ErrorState error={error} onRetry={reload} /> : null}
           {data && down.length === 0 ? (
-            <div className="card-body" style={{ display: "flex", gap: 10, alignItems: "center", color: "var(--up-text)" }}>
+            <div className="card-body ok-message">
               <Icon name="check" /> No monitor is down right now.
             </div>
           ) : null}

@@ -77,7 +77,7 @@ export function AddMonitorDialog({ open, onClose }: { open: boolean; onClose: ()
         </>
       }
     >
-      <form id={formId} onSubmit={submit} noValidate className="stack" style={{ gap: 14 }}>
+      <form id={formId} onSubmit={submit} noValidate className="stack form-stack">
         <div className="field">
           <label htmlFor={inputId}>Website URL</label>
           <input

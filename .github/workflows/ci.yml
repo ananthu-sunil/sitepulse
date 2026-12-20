@@ -86,6 +86,12 @@ jobs:
       # two images built above on a private Docker network; no database and no host ports.
       - name: Check the client's nginx (metrics blocked, SPA routes, caching, security headers)
         run: bash scripts/tests/check-nginx-metrics.sh sitepulse-server:ci sitepulse-client:ci
+
+      # The frontend under the real CSP (style-src 'self', no 'unsafe-inline') in headless Chromium:
+      # every route renders, reports no CSP violation and has no inline style attribute; a positive
+      # control page proves violations are detected. Uses a stand-in for the API, no database.
+      - name: Check that the frontend renders under the Content-Security-Policy
+        run: bash scripts/tests/check-client-csp.sh sitepulse-client:ci
       - name: Check CloudWatch logging configuration
         run: bash scripts/tests/check-observability.sh
 

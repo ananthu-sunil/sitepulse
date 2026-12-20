@@ -97,8 +97,29 @@ for (const route of ["/monitors", "/monitors/1", "/incidents", "/settings", "/so
 const shell = await fetch(`${CLIENT}/monitors/1`);
 const shellHtml = await shell.text();
 const csp = shell.headers.get("content-security-policy") ?? "";
-check(csp.includes("default-src 'self'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-inline"),
-  `the shell has a strict Content-Security-Policy (${csp.slice(0, 60)}...)`);
+// The exact policy the frontend is built for: styles only from the stylesheet (the components use
+// no inline styles; scripts/tests/check-client-csp.sh proves it renders under this policy in a
+// real browser), scripts only from the bundle, no inline or eval anything, no framing.
+const directives = Object.fromEntries(csp.split(";").map((d) => d.trim()).filter(Boolean).map((d) => {
+  const [name, ...values] = d.split(/\s+/);
+  return [name, values.join(" ")];
+}));
+const EXPECTED_CSP = {
+  "default-src": "'self'",
+  "script-src": "'self'",
+  "style-src": "'self'",
+  "img-src": "'self' data:",
+  "font-src": "'self'",
+  "connect-src": "'self'",
+  "object-src": "'none'",
+  "base-uri": "'self'",
+  "form-action": "'self'",
+  "frame-ancestors": "'none'",
+};
+check(JSON.stringify(directives) === JSON.stringify(EXPECTED_CSP),
+  `the Content-Security-Policy is exactly the documented policy (got: ${csp})`);
+check(!/unsafe-inline|unsafe-eval|unsafe-hashes|style-src-attr|style-src-elem|script-src-attr/.test(csp),
+  "the CSP has no 'unsafe-inline', 'unsafe-eval', 'unsafe-hashes' or attribute/element-level exceptions");
 check(shell.headers.get("x-content-type-options") === "nosniff" && shell.headers.get("x-frame-options") === "DENY",
   "the shell has X-Content-Type-Options and X-Frame-Options");
 check((shell.headers.get("cache-control") ?? "").includes("no-cache"), `the shell is revalidated on every load (Cache-Control: ${shell.headers.get("cache-control")})`);

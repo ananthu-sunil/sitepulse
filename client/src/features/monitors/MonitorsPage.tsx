@@ -123,7 +123,7 @@ function MonitorTable({ monitors }: { monitors: MonitorSummary[] }) {
               <td><StatusBadge status={m.status} /></td>
               <td>
                 <div className="monitor-name">
-                  <div style={{ minWidth: 0 }}>
+                  <div className="min-w-0">
                     <Link to={`/monitors/${m.target.id}`} onClick={(e) => e.stopPropagation()}>{displayUrl(m.target.url)}</Link>
                     <div className="monitor-url">{m.target.url}</div>
                   </div>
@@ -149,7 +149,7 @@ function MonitorCards({ monitors }: { monitors: MonitorSummary[] }) {
           <StatusBadge status={m.status} />
           <Link className="grow" to={`/monitors/${m.target.id}`}>{displayUrl(m.target.url)}</Link>
           <span className="mono">{formatMs(m.latestScan?.responseTimeMs)}</span>
-          <span className="muted" style={{ width: "100%", fontSize: 12 }}>
+          <span className="muted monitor-card-meta">
             Uptime 24 h {formatPercent(m.health?.uptimePercentage)} · Last check {m.latestScan ? <RelativeTime iso={m.latestScan.scannedAt} /> : "never"}
           </span>
         </li>

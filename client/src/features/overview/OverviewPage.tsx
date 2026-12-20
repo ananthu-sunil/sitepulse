@@ -3,18 +3,39 @@ import { Icon } from "../../components/Icon";
 import { PageHeader } from "../../components/PageHeader";
 import { StatusBadge, StatusDot } from "../../components/StatusBadge";
 import { EmptyState, ErrorState, RefreshControl, RelativeTime, Skeleton, SkeletonRows, StaleDataBanner } from "../../components/feedback";
-import { averageResponseTime, averageUptime, countStatuses, recentActivity, type MonitorStatus, type MonitorSummary } from "../../services/monitors";
+import { averageResponseTime, averageUptime, countStatuses, recentActivity, type MonitorStatus, type MonitorSummary, type StatusCounts } from "../../services/monitors";
 import { describeScan, displayUrl, formatMs, formatPercent } from "../../services/format";
 import { STATUS_META, STATUS_ORDER } from "../../services/status-meta";
 import { useMonitorSummaries } from "../monitors/use-monitor-summaries";
 
-const DISTRIBUTION_COLORS: Record<MonitorStatus, string> = {
-  up: "var(--up)",
-  down: "var(--down)",
-  pending: "var(--pending)",
-  paused: "var(--paused)",
-  unknown: "var(--unknown)",
-};
+/**
+ * One segment per status, proportional to its count. Drawn in SVG: the widths are SVG attributes
+ * and the colours CSS classes (fill-up, ...), so no inline style is needed (see the CSP).
+ */
+function DistributionBar({ counts }: { counts: StatusCounts }) {
+  const shown = STATUS_ORDER.filter((s) => counts[s] > 0);
+  const widths = shown.map((s) => (counts[s] / counts.total) * 100);
+  const segments = shown.map((status, i) => ({
+    status,
+    width: widths[i],
+    // Each segment starts where the previous ones end.
+    x: widths.slice(0, i).reduce((sum, w) => sum + w, 0),
+  }));
+  return (
+    <svg
+      className="distribution"
+      viewBox="0 0 100 10"
+      preserveAspectRatio="none"
+      role="img"
+      aria-label={STATUS_ORDER.map((s) => `${counts[s]} ${STATUS_META[s].label}`).join(", ")}
+    >
+      <rect className="distribution-track" x={0} y={0} width={100} height={10} />
+      {segments.map((s) => (
+        <rect key={s.status} className={`fill-${s.status}`} x={s.x} y={0} width={s.width} height={10} />
+      ))}
+    </svg>
+  );
+}
 
 export function OverviewPage() {
   const { data, error, loading, refreshing, updatedAt, reload } = useMonitorSummaries();
@@ -49,7 +70,7 @@ function OverviewSkeleton() {
     <div className="stack" aria-busy="true">
       <div className="grid grid-stats">
         {Array.from({ length: 5 }, (_, i) => (
-          <div key={i} className="card stat"><Skeleton width={90} height={12} /><div style={{ marginTop: 12 }}><Skeleton width={60} height={26} /></div></div>
+          <div key={i} className="card stat"><Skeleton size="label" /><div className="stat-skeleton-value"><Skeleton size="stat" /></div></div>
         ))}
       </div>
       <div className="card"><SkeletonRows rows={5} label="Loading monitors" /></div>
@@ -93,7 +114,7 @@ function OverviewContent({ monitors }: { monitors: MonitorSummary[] }) {
               <span className="muted">{attention.length ? `${attention.length} monitor${attention.length === 1 ? "" : "s"}` : ""}</span>
             </div>
             {attention.length === 0 ? (
-              <div className="card-body" style={{ display: "flex", gap: 10, alignItems: "center", color: "var(--up-text)" }}>
+              <div className="card-body ok-message">
                 <Icon name="check" /> {active ? "All active monitors are operational." : "No active monitors."}
               </div>
             ) : (
@@ -128,8 +149,8 @@ function OverviewContent({ monitors }: { monitors: MonitorSummary[] }) {
                     <StatusDot status={scan.available ? "up" : "down"} />
                     <Link className="grow" to={`/monitors/${target.id}`}>{displayUrl(target.url)}</Link>
                     <span className="mono muted nowrap">{describeScan(scan)}</span>
-                    <span className="mono nowrap" style={{ minWidth: 64, textAlign: "right" }}>{formatMs(scan.responseTimeMs)}</span>
-                    <span className="muted" style={{ minWidth: 64, textAlign: "right" }}><RelativeTime iso={scan.scannedAt} /></span>
+                    <span className="mono nowrap activity-cell">{formatMs(scan.responseTimeMs)}</span>
+                    <span className="muted activity-cell"><RelativeTime iso={scan.scannedAt} /></span>
                   </li>
                 ))}
               </ul>
@@ -141,14 +162,10 @@ function OverviewContent({ monitors }: { monitors: MonitorSummary[] }) {
           <section className="card" aria-labelledby="distribution-title">
             <div className="card-header"><h2 id="distribution-title">Status distribution</h2></div>
             <div className="card-body">
-              <div className="distribution" role="img" aria-label={STATUS_ORDER.map((s) => `${counts[s]} ${STATUS_META[s].label}`).join(", ")}>
-                {STATUS_ORDER.filter((s) => counts[s] > 0).map((s) => (
-                  <span key={s} style={{ width: `${(counts[s] / counts.total) * 100}%`, background: DISTRIBUTION_COLORS[s] }} />
-                ))}
-              </div>
+              <DistributionBar counts={counts} />
               <div className="legend">
                 {STATUS_ORDER.map((s) => (
-                  <div key={s} style={{ display: "contents" }}>
+                  <div key={s} className="legend-row">
                     <span className="legend-label"><span className={`dot dot-${s}`} aria-hidden="true" />{STATUS_META[s].label}</span>
                     <span className="mono">{counts[s]}</span>
                   </div>

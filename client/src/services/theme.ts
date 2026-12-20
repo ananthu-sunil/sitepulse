@@ -24,8 +24,8 @@ export function resolveTheme(preference: ThemePreference): Theme {
 }
 
 export function applyTheme(theme: Theme): void {
+  // color-scheme follows from [data-theme] in global.css (no inline style, see the CSP).
   document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
 }
 
 export function useTheme() {

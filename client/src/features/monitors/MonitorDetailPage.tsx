@@ -93,9 +93,9 @@ function Breadcrumb({ label }: { label: string }) {
 function DetailSkeleton() {
   return (
     <div className="stack" aria-busy="true" role="status" aria-label="Loading monitor">
-      <Skeleton width="40%" height={24} />
-      <div className="card card-body"><Skeleton height={48} /></div>
-      <div className="card card-body"><Skeleton height={160} /></div>
+      <Skeleton size="title" />
+      <div className="card card-body"><Skeleton size="block-sm" /></div>
+      <div className="card card-body"><Skeleton size="block-lg" /></div>
     </div>
   );
 }
@@ -124,14 +124,14 @@ function MonitorDetail({ target, health, healthError, scans, scansError, loading
       <PageHeader
         breadcrumb={<><Link to="/monitors">Monitors</Link><span aria-hidden="true">/</span><span aria-current="page">{displayUrl(target.url)}</span></>}
         title={
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-            <span style={{ overflowWrap: "anywhere" }}>{displayUrl(target.url)}</span>
+          <span className="title-with-badge">
+            <span className="break-anywhere">{displayUrl(target.url)}</span>
             <StatusBadge status={status} />
           </span>
         }
         description={
           href ? (
-            <a href={href} target="_blank" rel="noopener noreferrer" style={{ display: "inline-flex", gap: 4, alignItems: "center", overflowWrap: "anywhere" }}>
+            <a href={href} target="_blank" rel="noopener noreferrer" className="external-link">
               {target.url} <Icon name="external" size={12} /><span className="visually-hidden">(opens in a new tab)</span>
             </a>
           ) : target.url
@@ -146,7 +146,7 @@ function MonitorDetail({ target, health, healthError, scans, scansError, loading
 
       {backgroundError ? <StaleDataBanner error={backgroundError} onRetry={onReload} /> : null}
       {!target.active ? (
-        <div className="banner banner-info" role="status" style={{ marginBottom: 16 }}>
+        <div className="banner banner-info page-banner" role="status">
           <Icon name="pause" />
           <span>Monitoring is paused since <RelativeTime iso={target.updatedAt} />. The worker does not check this website until you resume it. Its history is kept.</span>
         </div>
@@ -154,7 +154,7 @@ function MonitorDetail({ target, health, healthError, scans, scansError, loading
 
       <div className="stack">
         <section className="card" aria-label="Current state">
-          <dl className="kv kv-4" style={{ margin: 0 }}>
+          <dl className="kv kv-4">
             <Metric label="Response time" hint="Latest check" loading={loadingDetails}>{formatMs(latest?.responseTimeMs)}</Metric>
             <Metric label="HTTP status" hint="Latest check" loading={loadingDetails}>
               {latest ? (latest.statusCode !== null ? <span className="mono">{latest.statusCode}</span> : describeScan(latest)) : "—"}
@@ -164,7 +164,7 @@ function MonitorDetail({ target, health, healthError, scans, scansError, loading
             <Metric label="Failures in a row" loading={loadingDetails}>{healthError || !health ? "—" : health.consecutiveFailures}</Metric>
             <Metric label="Last check" loading={loadingDetails}>{latest ? <RelativeTime iso={latest.scannedAt} /> : "Never"}</Metric>
             <Metric label="Last successful check" loading={loadingDetails}>
-              {lastSuccess ? <RelativeTime iso={lastSuccess.scannedAt} /> : scans && scans.length > 0 ? <span className="muted" style={{ fontSize: 13 }}>Not in the last {scans.length} checks</span> : "—"}
+              {lastSuccess ? <RelativeTime iso={lastSuccess.scannedAt} /> : scans && scans.length > 0 ? <span className="muted text-sm">Not in the last {scans.length} checks</span> : "—"}
             </Metric>
             <Metric label="Monitoring since">
               <time dateTime={target.createdAt} title={formatDateTime(target.createdAt)}>{new Date(target.createdAt).toLocaleDateString()}</time>
@@ -177,7 +177,7 @@ function MonitorDetail({ target, health, healthError, scans, scansError, loading
         {scansError ? (
           <div className="card"><ErrorState error={scansError} title="Could not load the check history" onRetry={onReload} /></div>
         ) : scans === null ? (
-          <div className="card card-body"><Skeleton height={120} /></div>
+          <div className="card card-body"><Skeleton size="block" /></div>
         ) : scans.length === 0 ? (
           <div className="card">
             <EmptyState icon="clock" title={target.active ? "Waiting for the first check" : "No checks recorded"}>
@@ -222,8 +222,8 @@ function Metric({ label, hint, loading = false, children }: { label: string; hin
   return (
     <div>
       <dt>{label}</dt>
-      <dd>{loading ? <Skeleton width={70} height={18} /> : children}</dd>
-      {hint ? <dd className="stat-hint" style={{ margin: 0 }}>{hint}</dd> : null}
+      <dd>{loading ? <Skeleton size="value" /> : children}</dd>
+      {hint ? <dd className="stat-hint">{hint}</dd> : null}
     </div>
   );
 }
@@ -256,7 +256,7 @@ function ChecksTable({ scans }: { scans: Scan[] }) {
               <tr key={scan.id}>
                 <td className="nowrap"><time dateTime={scan.scannedAt}>{formatDateTime(scan.scannedAt)}</time></td>
                 <td>
-                  <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+                  <span className="inline-status">
                     <StatusDot status={scan.available ? "up" : "down"} />
                     {scan.available ? "Available" : "Failed"}
                   </span>

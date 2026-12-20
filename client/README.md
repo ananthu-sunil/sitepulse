@@ -46,7 +46,8 @@ src/
 │   ├── monitors.ts          status derivation and overview aggregates
 │   ├── format.ts, validation.ts, theme.ts, time.ts, status-meta.ts
 ├── types/api.ts             response types, mirroring backend/src and server/src
-├── styles/global.css        design system: tokens (light and dark), layout, components
+├── styles/global.css        design system: tokens (light and dark), layout, components, utilities
+│                            (the only place styles live; no inline styles, see the CSP section)
 └── test/                    test setup, API fixtures and mock, router render helper
 ```
 
@@ -117,6 +118,8 @@ The root `npm run typecheck` and `npm test` include the client, so CI runs them.
 - every page with a mocked `fetch`: skeleton, data, empty state, error and retry, request
   deduplication, filtering;
 - the add-monitor flow: client validation, 409 from the server, success and navigation;
+- CSP compatibility: no inline styles, style writes, `<style>` elements or raw HTML in any source
+  file;
 - pause after confirmation (and no request on Cancel), the not-found page, never linking a
   non-http URL, and the incidents page.
 
@@ -129,18 +132,50 @@ now also has:
 - the SPA fallback (`try_files … /index.html`), so a refresh on `/monitors/12` works;
 - `/assets/` cached for a year (content-hashed names), `index.html` with `Cache-Control: no-cache`,
   and a real 404 for a missing asset;
-- security headers on every response: a strict Content-Security-Policy (`'self'` only, no inline
-  scripts or styles, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
-  `X-Frame-Options: DENY` and `Referrer-Policy`; `server_tokens off`; gzip.
+- security headers on every response: a strict Content-Security-Policy (below),
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy`;
+  `server_tokens off`; gzip.
 
-`scripts/tests/check-nginx-metrics.sh` (CI) tests all of this against the real images.
+### Content-Security-Policy
+
+```text
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
+connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+```
+
+There is no `'unsafe-inline'`, no `'unsafe-eval'` and no `style-src-attr` exception. The client is
+built so it needs none:
+- **Styles** come only from the bundled stylesheet (`src/styles/global.css`). The components use no
+  `style={…}` props: static styles are classes, skeleton sizes are size classes (`sk-*`), and the
+  status-distribution bar is an SVG whose segment widths are SVG attributes and whose colours are
+  classes (`fill-up`, …). Charts and sparklines are SVG with attributes, not inline CSS.
+- **Why no inline styles even though React would get away with them.** React applies the `style`
+  prop through the CSSOM (`element.style.setProperty`), which CSP does not restrict. A browser test
+  confirmed this: the earlier version with 37 inline styles produced no violation, while a control
+  page with one `style` attribute was blocked. That behaviour stops covering us as soon as markup is
+  rendered as HTML (server-side rendering) or a library writes the `style` attribute itself. Without
+  inline styles, the policy holds regardless.
+- **`style-src-attr 'unsafe-inline'` was evaluated and not needed.** It would allow `style`
+  attributes only (not `<style>` elements or scripts), so its risk is limited to CSS injection
+  through attributes. Nothing in the app uses them, so the exception would only weaken the policy.
+- **Scripts:** one hashed module bundle, no inline script, no `eval`.
+
+The policy is checked in CI three ways:
+- `scripts/tests/check-nginx-metrics.sh` checks the exact header and that `index.html` has no inline
+  script or style;
+- `src/test/no-inline-styles.test.ts` fails on any `style={…}`, `element.style` write,
+  `setAttribute("style")`, `<style>` element or `dangerouslySetInnerHTML` in the sources;
+- `scripts/tests/check-client-csp.sh` opens every route of the built image in headless Chromium
+  behind its real nginx. It fails on any CSP violation, on a page that does not render, or on any
+  `style` attribute in the rendered DOM. A positive-control page must be blocked, which proves the
+  detection works.
 
 ## Security review
 
 - **XSS:** no `dangerouslySetInnerHTML`, no HTML from the API; React escapes all text. Monitor
   URLs are user input: they are only used as a link target when they parse as `http:` or
   `https:` (`safeHref`), and external links use `rel="noopener noreferrer"`. The CSP blocks inline
-  and third-party scripts as a second line of defence.
+  and third-party scripts and inline styles as a second line of defence.
 - **Storage:** only the theme preference (`sitepulse.theme`) is kept in `localStorage`. There are no
   tokens, cookies or credentials.
 - **Secrets:** the bundle contains no credentials and no infrastructure addresses: only the
