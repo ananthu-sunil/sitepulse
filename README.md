@@ -78,16 +78,22 @@ The shared backend package contains database access, scanning, migration, and he
 
 **[View the complete SitePulse architecture](ARCHITECTURE.md)**: diagrams and explanations of the application, CI/CD, AWS infrastructure, Kubernetes/GitOps and observability.
 
-The same images run in three independent environments:
+The same source code and Dockerfiles support three independent environments. Each builds or
+obtains its own images; the image artifacts are not shared:
 
 | Environment | Deployment | Database | Monitoring |
 |---|---|---|---|
-| Local development | Docker Compose (`compose.yml`) | PostgreSQL container | – |
-| AWS production | GitHub Actions → Amazon ECR → SSM Run Command → Docker Compose on one EC2 host | Amazon RDS for PostgreSQL (private subnets) | CloudWatch logs, alarms and dashboard → SNS email |
-| Local Kubernetes | Kind cluster, Helm charts synced from Git by Argo CD | PostgreSQL Deployment with a PVC | Prometheus, kube-state-metrics, Grafana, Alertmanager → Slack |
+| Local development | Docker Compose (`compose.yml`), images built locally | PostgreSQL container | – |
+| AWS production | GitHub Actions → Amazon ECR (SHA-tagged images) → SSM Run Command → Docker Compose on one EC2 host | Amazon RDS for PostgreSQL (private subnets) | CloudWatch logs, alarms and dashboard → SNS email |
+| Local Kubernetes | Kind cluster with locally built images loaded by `kind load`, Helm charts synced from Git by Argo CD | PostgreSQL Deployment with a PVC | Prometheus, kube-state-metrics, Grafana, Alertmanager → Slack |
 
 The Kubernetes environment is not deployed by the pipeline and does not use ECR. Its Prometheus
-stack is separate from the CloudWatch monitoring of AWS production.
+stack is separate from the CloudWatch monitoring of AWS production, which does not scrape the
+application's Prometheus metrics.
+
+**Status:** AWS production was previously deployed and verified by the project owner, then shut down to avoid ongoing
+costs. No AWS production endpoint is currently running. The local Kind environment runs only when
+it is started. See [Environment status](ARCHITECTURE.md#environment-status).
 
 ---
 

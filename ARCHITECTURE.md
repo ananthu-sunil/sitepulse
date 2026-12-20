@@ -4,13 +4,15 @@ SitePulse is a website-monitoring platform. A background worker checks every act
 fixed interval and stores each result in PostgreSQL. An Express API exposes the monitored targets,
 their scan history and a 24-hour health summary. A React dashboard, served by nginx, shows them.
 
-The same application images run in three separate environments:
+The same application source code and Dockerfiles (`docker/server`, `docker/worker`,
+`docker/client`) support three separate environments. Each environment gets its images its own
+way, so the image artifacts themselves are **not** shared between them:
 
-| Environment | Purpose | How it is deployed | Database | Monitoring |
-|---|---|---|---|---|
-| **Docker Compose (local)** | Development and integration testing | `docker compose up` (`compose.yml`) | `postgres:18.4` container | none |
-| **AWS production** | The production deployment | GitHub Actions → Amazon ECR → AWS Systems Manager (SSM) → Docker Compose on one EC2 host (`compose.prod.yml`) | Amazon RDS for PostgreSQL 17 | Amazon CloudWatch (logs, alarms, dashboard) and SNS email |
-| **Kubernetes (local Kind)** | GitOps and Kubernetes practice | Argo CD syncs Helm charts from Git to a local Kind cluster | `postgres:17` Deployment with a PVC | Prometheus, kube-state-metrics, Grafana, Alertmanager → Slack |
+| Environment | Purpose | Images | How it is deployed | Database | Monitoring |
+|---|---|---|---|---|---|
+| **Docker Compose (local)** | Development and integration testing | Built locally by `docker compose build` (`sitepulse-*:latest`) | `docker compose up` (`compose.yml`) | `postgres:18.4` container | none |
+| **AWS production** | The production deployment | Built by GitHub Actions and pushed to Amazon ECR, tagged with the full commit SHA | GitHub Actions → Amazon ECR → AWS Systems Manager (SSM) → Docker Compose on one EC2 host (`compose.prod.yml`) | Amazon RDS for PostgreSQL 17 | Amazon CloudWatch (logs, alarms, dashboard) and SNS email |
+| **Kubernetes (local Kind)** | GitOps and Kubernetes practice | Built locally (`sitepulse-*:kind`) and loaded into the cluster with `kind load docker-image` | Argo CD syncs Helm charts from Git to a local Kind cluster | `postgres:17` Deployment with a PVC | Prometheus, kube-state-metrics, Grafana, Alertmanager → Slack |
 
 > **AWS production and the Kind cluster are independent deployment targets.** They share the
 > source code and the Dockerfiles, nothing else. No pipeline deploys to Kubernetes, Kind does not
@@ -18,19 +20,42 @@ The same application images run in three separate environments:
 > Prometheus/Grafana/Alertmanager stack runs only on Kind. AWS production is monitored by
 > CloudWatch.
 
+## Environment status
+
+- **AWS production: shut down. No AWS production endpoint is running.** The AWS environment was
+  previously deployed with Terraform and verified by the project owner. It was then shut down
+  with the [shutdown and reactivation runbook](infra/terraform/shutdown-procedure.md) to avoid
+  ongoing costs. The runbook destroys everything in `infra/terraform` (VPC, EC2, RDS and its data,
+  IAM roles, the SSM document, log groups, alarms, dashboard, SNS). It keeps the Terraform state
+  bucket and the resources Terraform does not manage, such as the GitHub OIDC provider and the
+  image-publishing role, and leaves the ECR repositories and the database URL parameter for
+  review.
+- **What the AWS sections describe.** The architecture as defined in Terraform, the workflows
+  and the deployment scripts, which a reactivation (`terraform apply`, see the runbook) recreates.
+  They do not describe running resources. While AWS is shut down, the `deploy` job of
+  `ecr-publish.yml` has no instance to deploy to. The "What has and has not been verified"
+  sections in [`docs/automated-deployment.md`](docs/automated-deployment.md#what-has-and-has-not-been-verified)
+  and [`infra/terraform/README.md`](infra/terraform/README.md) record what had been tested when
+  each change was written; this document adds no runtime verification of its own.
+- **Local Kind cluster: runs only when started.** It is independent of AWS and lives on the
+  developer machine. When the cluster (or Docker) is stopped, nothing in it is running or
+  reachable, including the Prometheus stack and its Slack alerts.
+- **Local Docker Compose:** started on demand for development.
+
 ---
 
 ## Contents
 
-1. [System overview](#system-overview)
-2. [Application architecture](#1-application-architecture)
-3. [CI/CD and production deployment](#2-cicd-and-production-deployment)
-4. [AWS infrastructure](#3-aws-infrastructure)
-5. [Kubernetes and GitOps](#4-kubernetes-and-gitops)
-6. [Observability](#5-observability)
-7. [Key architecture decisions](#6-key-architecture-decisions)
-8. [Security boundaries](#7-security-boundaries)
-9. [Implementation documentation](#8-implementation-documentation)
+1. [Environment status](#environment-status)
+2. [System overview](#system-overview)
+3. [Application architecture](#1-application-architecture)
+4. [CI/CD and production deployment](#2-cicd-and-production-deployment)
+5. [AWS infrastructure](#3-aws-infrastructure)
+6. [Kubernetes and GitOps](#4-kubernetes-and-gitops)
+7. [Observability](#5-observability)
+8. [Key architecture decisions](#6-key-architecture-decisions)
+9. [Security boundaries](#7-security-boundaries)
+10. [Implementation documentation](#8-implementation-documentation)
 
 ---
 
@@ -47,15 +72,15 @@ flowchart LR
         publish["ecr-publish.yml<br/>validate → publish → deploy"]
     end
 
-    subgraph aws["AWS production (Terraform, one region)"]
+    subgraph aws["AWS production (Terraform, one region) · currently shut down"]
         ecr[("Amazon ECR<br/>sitepulse/server · worker · client")]
         ssm["SSM Run Command<br/>sitepulse-production-deploy"]
         ec2["EC2 host (Docker Compose)<br/>client · server · worker"]
         rds[("RDS PostgreSQL 17<br/>private subnets")]
-        cw["CloudWatch logs, alarms,<br/>dashboard → SNS email"]
+        cw["CloudWatch logs, alarms,<br/>dashboard → SNS email<br/>(no Prometheus metrics)"]
     end
 
-    subgraph kind["Local Kind cluster (GitOps)"]
+    subgraph kind["Local Kind cluster (GitOps) · runs only when started"]
         argocd["Argo CD"]
         nsapp["namespace sitepulse<br/>client · server · worker · postgres"]
         nsobs["namespace observability<br/>Prometheus · kube-state-metrics<br/>Grafana · Alertmanager"]
@@ -70,7 +95,9 @@ flowchart LR
     ssm --> ec2
     ecr -- "pull by commit SHA" --> ec2
     ec2 --> rds
-    ec2 -- "container logs, metrics" --> cw
+    ec2 -- "container logs" --> cw
+    ec2 -. "AWS/EC2 service metrics" .-> cw
+    rds -. "AWS/RDS service metrics" .-> cw
     user -- "HTTP :8080" --> ec2
     ec2 -- "scans" --> sites
 
@@ -81,6 +108,7 @@ flowchart LR
     nsobs -- "alerts" --> slack
     user -- "127.0.0.1:8080 (NodePort 30080)" --> nsapp
     nsapp -- "scans" --> sites
+    dev(["Developer machine<br/>docker build + kind load"]) -. "local :kind images" .-> nsapp
 ```
 
 ---
@@ -156,6 +184,9 @@ flowchart LR
 
 ## 2. CI/CD and production deployment
 
+This is the pipeline as implemented. AWS production is currently shut down (see
+[Environment status](#environment-status)), so the `deploy` job has no instance to deploy to.
+
 | Workflow | Trigger | AWS access | What it does |
 |---|---|---|---|
 | `.github/workflows/ci.yml` | pull request to `main` | none | Typecheck, lint, tests on a real PostgreSQL, builds, Docker images, nginx and CSP browser checks, deployment-script tests, Helm lint/render, kubeconform, Argo CD policy checks, promtool/amtool, Grafana dashboard checks |
@@ -211,7 +242,9 @@ Points worth knowing:
 Defined in [`infra/terraform`](infra/terraform/README.md) (names use the prefix
 `sitepulse-production`). The state is kept in an encrypted, versioned S3 bucket with S3-native
 locking (`use_lockfile`), created by [`infra/state-bootstrap`](infra/state-bootstrap/README.md).
-The region is a required variable (`aws_region`) and is not fixed in the repository.
+The region is a required variable (`aws_region`) and is not fixed in the repository. The diagram
+shows what Terraform defines. These resources are currently destroyed
+([Environment status](#environment-status)).
 
 ```mermaid
 flowchart LR
@@ -263,7 +296,8 @@ flowchart LR
     ec2 -- "read database URL" --> param
     rds -. "password managed in" .-> secret
     ec2 -- "awslogs driver" --> logs
-    ec2 & rds -. "AWS/EC2, AWS/RDS metrics" .-> alarms
+    ec2 -. "AWS/EC2 service metrics" .-> alarms
+    rds -. "AWS/RDS service metrics" .-> alarms
     alarms --> sns
     alarms --- dash
     sns --> email
@@ -289,7 +323,9 @@ prepared by [`scripts/bootstrap-ec2.sh`](docs/ec2-bootstrap.md). After a reboot,
 ## 4. Kubernetes and GitOps
 
 A local [Kind](infra/kubernetes/local/README.md) cluster (`kindest/node:v1.36.4`, cluster name
-`sitepulse`) runs the same application through Helm and Argo CD v3.6.6. Git is the desired state:
+`sitepulse`) runs the same application, built from the same source and Dockerfiles, through Helm
+and Argo CD v3.6.6. Its images are not the ECR images: they are built on the developer machine,
+tagged `sitepulse-*:kind` and loaded with `kind load docker-image`. Git is the desired state:
 Argo CD tracks `main` of `https://github.com/ananthu-sunil/sitepulse.git`.
 
 ```mermaid
@@ -358,6 +394,9 @@ flowchart LR
 ## 5. Observability
 
 SitePulse has two monitoring stacks, one per deployment target. They do not share data.
+**Application Prometheus metrics (the server and worker `/metrics` endpoints) are collected only
+on Kind. They are not scraped in AWS production**, where CloudWatch receives the container logs
+and the EC2 and RDS service metrics only.
 
 ```mermaid
 flowchart LR
@@ -378,26 +417,33 @@ flowchart LR
         am --> slack
     end
 
-    subgraph awsmon["AWS production: CloudWatch"]
+    subgraph awsmon["AWS production: CloudWatch (currently shut down)"]
         direction LR
         dlogs["Docker awslogs driver<br/>server · worker · client · migration"]
         lg["CloudWatch Logs<br/>/sitepulse/production/*"]
-        met["AWS/EC2 and AWS/RDS metrics"]
+        ec2met["AWS/EC2 service metrics<br/>CPU, status checks"]
+        rdsmet["AWS/RDS service metrics<br/>CPU, free storage"]
         al["4 CloudWatch alarms"]
         db["Dashboard<br/>sitepulse-production-overview"]
         topic["SNS sitepulse-production-alerts"]
         mail(["Email"])
-        dlogs --> lg
-        met --> al --> topic --> mail
-        met --> db
+        noprom["Not collected in AWS:<br/>application Prometheus metrics<br/>(server and worker /metrics are not scraped)"]
+        dlogs -- "container logs" --> lg
+        ec2met --> al
+        rdsmet --> al
+        al --> topic --> mail
+        ec2met --> db
+        rdsmet --> db
         al --> db
     end
+    classDef absent stroke-dasharray: 5 5
+    class noprom absent
 ```
 
 | | Kind (Prometheus stack) | AWS production (CloudWatch) |
 |---|---|---|
-| Application metrics | Yes: Prometheus scrapes the server and worker `/metrics` | No: the `/metrics` endpoints are not scraped in production |
-| Infrastructure signals | kube-state-metrics (object state, not CPU or memory) | EC2 and RDS metrics: CPU, status checks, free storage |
+| Application metrics | Yes: Prometheus scrapes the server and worker `/metrics` | **No.** There is no Prometheus in AWS; the server and worker `/metrics` endpoints are not scraped |
+| Infrastructure signals | kube-state-metrics (object state, not CPU or memory) | AWS/EC2 and AWS/RDS service metrics: CPU, status checks, free storage |
 | Logs | `kubectl logs` | CloudWatch Logs, 14-day retention |
 | Alerts | 10 Prometheus rules (API down, worker metrics down, heartbeat missing, scans stalled, error rate, latency, scan failures, missing replicas, restarts, missing targets) → Alertmanager → Slack | 4 alarms → SNS → email |
 | Dashboards | Grafana, provisioned from `dashboards/*.json` | CloudWatch dashboard |
@@ -421,7 +467,7 @@ answers `/api/metrics` with 404 in every environment.
 | No NAT Gateway | The public-subnet host reaches AWS APIs through the Internet Gateway; RDS needs no internet. Saves the NAT cost. |
 | GitHub OIDC with narrowly scoped roles | No long-lived AWS keys. The deployment role can run exactly one command on one instance. |
 | SSM Run Command instead of SSH | No inbound administration port and no SSH keys. Every deployment is recorded by SSM and CloudTrail. |
-| Immutable SHA-tagged images | What was tested is what runs, and every release is traceable to a commit. |
+| Immutable SHA-tagged images in ECR (AWS) | What the pipeline validated is what production runs, and every release is traceable to a commit. Kind uses separately built local `:kind` images. |
 | Database URL in Parameter Store, mounted as a file | The password never appears in Git, images, environment variables or `docker inspect`. |
 | Kind with Argo CD for Kubernetes | Demonstrates GitOps (pull-based, self-healing, auditable) without the cost of a managed cluster, kept separate from production. |
 | Separate AppProjects for app and observability | Only the observability project may create the read-only ClusterRole that kube-state-metrics needs; the application project stays namespace-only. |

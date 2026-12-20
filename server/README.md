@@ -16,7 +16,7 @@ The `server` workspace runs the Express HTTP API. It uses `@sitepulse/backend` f
 | `GET /targets/:id/scans` | Recent scan history; default limit 50, maximum 100. |
 | `GET /targets/:id/status` | Health derived from the last 24 hours of scans. |
 
-The Docker client Nginx configuration routes browser API requests through `/api` to the server; direct Compose API access is on port 3000. See the root README and client README for browser behavior and dashboard views.
+The Docker client Nginx configuration routes browser API requests through `/api` to the server. In Docker Compose the server listens on port 3000 only inside the Compose network (no host port is published); from the host, use `http://localhost:8080/api/` through the client. See the root README and client README for browser behavior and dashboard views.
 
 ## Configuration
 
