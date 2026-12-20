@@ -186,9 +186,20 @@ The worker operates independently from the HTTP server.
 
 ### `client`
 
-The client is the frontend application built with React and Vite.
+The client is the SitePulse monitoring dashboard, built with React, TypeScript and Vite:
 
-The current frontend is intentionally minimal and serves as the foundation for the future SitePulse monitoring dashboard.
+- **Overview:** monitored, operational and down websites, average response time and uptime (24 h),
+  status distribution, monitors that need attention and the most recent checks.
+- **Monitors:** search and status filter, latest response time, trend, 24 h uptime and last check;
+  add a monitor (validated in the browser and by the API).
+- **Monitor details:** status, HTTP status, response time, 24 h uptime and average, failures in a
+  row, check history bars, a response-time chart, the last 100 checks, and pause/resume.
+- **Incidents** and **Settings:** current outages, API connectivity and the theme; incident history,
+  deleting monitors and authentication are clearly marked as not available, because the API does
+  not offer them yet.
+
+Everything shown comes from the existing API; nothing is simulated. Architecture, API contracts,
+development, tests and limitations: [`client/README.md`](client/README.md).
 
 ---
 
@@ -208,6 +219,8 @@ The current frontend is intentionally minimal and serves as the foundation for t
 - React
 - TypeScript
 - Vite
+- React Router
+- Vitest, Testing Library and jsdom (tests)
 
 ### Testing
 
@@ -1046,6 +1059,9 @@ npm run dev --workspace=worker
 ```bash
 npm run dev --workspace=client
 ```
+
+Vite proxies `/api` to `http://localhost:8080` (the Docker Compose client, which proxies to the
+server). Set `SITEPULSE_API_PROXY` to use another address. Tests: `npm test --workspace=client`.
 
 The development environment requires PostgreSQL to be available and the appropriate environment variables to be configured.
 
